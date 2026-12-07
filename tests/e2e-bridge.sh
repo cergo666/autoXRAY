@@ -42,6 +42,9 @@ check "RU render (xray -test с balancer и vlessRoute)" autoxray render
 check "xray -test принимает конфиг моста" xray run -test -c /usr/local/etc/xray/config.json
 check "nginx -t" nginx -t
 autoxray node list
+AX_DIAG_TARGET=http://93.184.216.34:8080/generate_204 AX_DIAG_CA=/tmp/ca/ca.pem autoxray node check 2 --json >/tmp/node-check.json &&
+  jq -e '.ru_https and (.nodes|length) == 1 and .nodes[0].id == 2 and .nodes[0].eu_exit.ok and .nodes[0].ru_to_eu.ok' /tmp/node-check.json >/dev/null &&
+  pass "node check: HTTPS RU, реальный EU и сквозной XHTTP" || { fail "node check"; cat /tmp/node-check.json; }
 [ "$(jq '.inbounds[0].settings.clients[0].id | .[14:18]' /usr/local/etc/xray/config.json)" = '"0000"' ] && pass "UUID пользователя моста с route 0000" || fail "route-группа UUID"
 [ "$(jq -r '.routing.balancers[0].fallbackTag' /usr/local/etc/xray/config.json)" = proxy-1 ] && pass "балансировщик без замеров уходит на первый EU-узел, а не напрямую" || fail "fallbackTag балансировщика: $(jq -r '.routing.balancers[0].fallbackTag' /usr/local/etc/xray/config.json)"
 

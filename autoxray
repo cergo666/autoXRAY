@@ -1570,10 +1570,91 @@ cmd_route() {
   esac
 }
 
+sub_check() (
+  local name="" syntax_only=0 arg tmp u domain token format ua bad=0 skipped=0 profile=0 path net result
+  for arg in "$@"; do case $arg in
+    --syntax-only) syntax_only=1 ;; -*) die "sub check [имя] [--syntax-only]" ;; *) [[ -z $name ]] || die "Укажите одного пользователя."; name=$arg ;;
+  esac; done
+  if [[ -z $name ]]; then name=$(active_names | awk '{print $1}'); fi
+  [[ -n $name ]] || die "Для проверки нужен активный пользователь."
+  u=$(user_must "$name") || return 1
+  if (( ! syntax_only )); then
+    [[ " $(active_names)" == *" $name "* ]] || die "Пользователь неактивен. Для проверки только форматов используйте --syntax-only."
+  fi
+  domain=$(st .domain); token=$(jq -r '.token // empty' <<<"$u")
+  [[ $token =~ ^[A-Za-z0-9]{20,32}$ ]] || die "Токен подписки имеет неверный формат."
+  tmp=$(mktemp -d) || return 2
+  trap 'rm -rf "$tmp"' EXIT
+  local base="https://$domain/$token"
+  for format in json yaml sing txt html; do
+    case $format in json) ua=Happ ;; yaml) ua=Mihomo ;; sing) ua=sing-box ;; txt) ua=Hiddify ;; html) ua=Mozilla/5.0 ;; esac
+    path="$tmp/$format"
+    if "$CURL" --noproxy "" -fsS --max-time 10 -A "$ua" -o "$path" "$base" 2>/dev/null &&
+       "$CURL" --noproxy "" -fsS --max-time 10 -A "$ua" -o "$tmp/explicit" "$base.$format" 2>/dev/null &&
+       cmp -s "$path" "$tmp/explicit"; then
+      printf '  %-8s выдача OK (%s)\n' "$format" "$ua"
+    else
+      warn "$format: файл не получен или отличается от явного формата."
+      rm -f "$path"; bad=1
+    fi
+  done
+  if [[ -f $tmp/html ]] && ! grep -qiE '<(!doctype html|html)' "$tmp/html"; then warn "html: личная страница не распознана."; bad=1; fi
+  if [[ -f $tmp/txt ]] && ! { base64 -d "$tmp/txt" >"$tmp/links" &&
+                            awk 'NF && !/^(vless|hy2|hysteria2):\/\// {exit 1}' "$tmp/links"; }; then
+    warn "txt: некорректный список ссылок."; bad=1
+  fi
+  for format in yaml sing; do
+    [[ -f $tmp/$format ]] || continue
+    local binary key
+    case $format in yaml) binary=mihomo; key=proxies ;; sing) binary=sing-box; key=outbounds ;; esac
+    # Генератор Clash выдаёт JSON, который является подмножеством YAML.
+    if ! jq -e --arg key "$key" '.[$key] | type == "array"' "$tmp/$format" >/dev/null 2>&1; then
+      warn "$format: структура подписки некорректна."; bad=1; continue
+    fi
+    if ! command -v "$binary" >/dev/null; then warn "$format: нужен $binary для проверки клиентским ядром."; skipped=1; continue; fi
+    mkdir -p "$tmp/$binary"
+    if [[ $format == yaml ]]; then
+      timeout 25 mihomo -t -f "$tmp/$format" -d "$tmp/$binary" >"$tmp/core.log" 2>&1
+    else
+      timeout 25 sing-box -D "$tmp/$binary" check -c "$tmp/$format" >"$tmp/core.log" 2>&1
+    fi
+    if [[ $? == 0 ]]; then printf '  %-8s проверка %s OK\n' "$format" "$binary"
+    else warn "$format: ядро $binary не приняло конфигурацию или проверка истекла."; bad=1; fi
+  done
+  if [[ -f $tmp/json ]]; then
+    if ! jq -ec 'if type == "array" and all(.[]; (.outbounds|type) == "array") then .[] else error("invalid profiles") end' "$tmp/json" >"$tmp/profiles" 2>/dev/null; then
+      if ! jq -e 'type == "array" and length == 0' "$tmp/json" >/dev/null 2>&1; then warn "json: некорректный список профилей."; bad=1; fi
+    elif ! command -v xray >/dev/null; then warn "json: нужен Xray."; skipped=1
+    else
+      local config out tested=0
+      while IFS= read -r config; do
+        profile=$((profile + 1))
+        jq 'del(.remarks)' <<<"$config" >"$tmp/client.json"
+        if ! timeout 15 xray run -test -c "$tmp/client.json" >"$tmp/core.log" 2>&1; then
+          warn "json: Xray отклонил профиль $profile."; bad=1; continue
+        fi
+        printf '  json     Xray принял профиль %d\n' "$profile"
+        ((syntax_only)) && continue
+        out=$(jq -c '.outbounds[] | select(.tag == "proxy" and (.protocol == "vless" or .protocol == "hysteria"))' <<<"$config")
+        [[ -n $out ]] || continue
+        tested=$((tested + 1))
+        net=$(jq -r '.streamSettings.network // .protocol' <<<"$out")
+        result=$(diagnostic_xray_probe "$DIAG_TARGET" 204 <<<"$out") || bad=1
+        printf '  %-8s профиль %d · %s\n' "$net" "$profile" "$(jq -r .stage <<<"$result")"
+      done <"$tmp/profiles"
+      if (( ! syntax_only && ! tested )); then warn "json: нет доступных транспортов для сквозной пробы."; skipped=1; fi
+    fi
+  fi
+  ((bad == 0)) || return 1
+  ((skipped == 0)) || return 2
+  ok "✅ Проверка подписки завершена."
+)
+
 # autoxray sub statusnode on|off — необязательный профиль-строка «Осталось 12 ГБ, до 30.10.2026» в подписках
 cmd_sub() {
   need_state
   case ${1:-status} in
+    check) shift; sub_check "$@" ;;
     statusnode) need_root
       case ${2:-} in
         on) st_edit '.sub.statusnode = true'; locked render_subs; ok "✅ В подписках появится строка со статусом (остаток трафика и срок), обновляется раз в 5 минут" ;;
@@ -2626,6 +2707,89 @@ parse_vless() {
      extra: $extra, sni: $sni, fp: $fp, alpn: (if $alpn == "" then ["h2", "http/1.1"] else ($alpn | split(",")) end), flow: $flow}'
 }
 
+# Временный Xray принимает один outbound на stdin и выводит одну запись результата.
+diagnostic_xray_probe() (
+  local url=$1 expect=$2 tmp pid="" port i meta http ms stage=request_failed
+  tmp=$(mktemp -d) || return 2
+  trap 'if [[ -n $pid ]]; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi; rm -rf "$tmp"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  port=$(shuf -i 32768-60999 -n1)
+  if ! jq -e --argjson port "$port" --arg ca "${AX_DIAG_CA:-}" '
+    select(type == "object" and (.protocol | type == "string")) |
+    if $ca != "" and .streamSettings.security == "tls" then
+      .streamSettings.tlsSettings.certificates += [{usage:"verify",certificateFile:$ca}]
+    else . end |
+    {log:{loglevel:"none"},inbounds:[{listen:"127.0.0.1",port:$port,protocol:"socks",settings:{udp:false}}],outbounds:[.]}
+  ' >"$tmp/client.json"; then
+    printf '{"ok":false,"stage":"outbound_missing"}\n'; return 1
+  fi
+  xray run -c "$tmp/client.json" >/dev/null 2>&1 9>&- &
+  pid=$!
+  for ((i = 0; i < 25; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    if ss -H -ltnp "sport = :$port" | grep -Fq "pid=$pid,"; then
+      if meta=$("$CURL" --noproxy "" -sS --max-time "${AX_DIAG_TIMEOUT:-10}" -o "$tmp/body" \
+                    -w '%{http_code} %{time_total}' --socks5-hostname "127.0.0.1:$port" "$url" 2>/dev/null); then
+        read -r http ms <<<"$meta"
+        if [[ $expect == warp && $http == 200 ]] && grep -qE '^warp=(on|plus)$' "$tmp/body"; then stage=ok
+        elif [[ $expect == 204 && $http == 204 ]]; then stage=ok
+        else stage=unexpected_response; fi
+      fi
+      jq -nc --arg stage "$stage" --arg http "${http:-}" --arg ms "${ms:-}" '
+        {ok:($stage=="ok"),stage:$stage,http_status:($http|tonumber? // null),ms:(try ($ms|tonumber * 1000|floor) catch null)}'
+      [[ $stage == ok ]]; return
+    fi
+    sleep 0.1
+  done
+  printf '{"ok":false,"stage":"xray_start_failed"}\n'; return 1
+)
+
+DIAG_TARGET="${AX_DIAG_TARGET:-https://www.gstatic.com/generate_204}"
+
+node_check() (
+  local node="" json=0 arg id name out ingress eu full bad=0 domain user token user_data uuid profiles
+  for arg in "$@"; do case $arg in
+    --json) json=1 ;; -*) die "node check [id|имя] [--json]" ;; *) [[ -z $node ]] || die "Укажите только один узел."; node=$arg ;;
+  esac; done
+  command -v xray >/dev/null || die "Нужен Xray."
+  [[ -r $XRAY_CFG ]] || die "Конфиг Xray недоступен. Запустите с sudo."
+  local selected
+  selected=$(jq -ce --arg node "$node" '[.nodes[] | select($node == "" or .name == $node or (.id|tostring) == $node)] | select(length > 0)' "$STATE") || die "Узел не найден."
+  domain=$(st .domain)
+  user=$(active_names | tr ' ' '\n' | while IFS= read -r name; do
+    [[ -n $name ]] || continue
+    if user_get "$name" | jq -e '(.hide // []) | index("xhttp") == null' >/dev/null; then printf '%s\n' "$name"; break; fi
+  done)
+  [[ -n $user ]] || die "Для сквозной проверки нужен активный пользователь с профилем XHTTP."
+  user_data=$(user_get "$user")
+  token=$(jq -r .token <<<"$user_data")
+  uuid=$(jq -r .uuid <<<"$user_data")
+  profiles=$(sub_json "$user") || die "Не удалось собрать профили проверки."
+  [[ $token =~ ^[A-Za-z0-9]{20,32}$ ]] || die "Не удалось получить токен тестируемого пользователя."
+  if "$CURL" --noproxy "" -fsS --max-time 8 -o /dev/null "https://$domain/$token.json" 2>/dev/null; then ingress=true
+  else ingress=false; bad=1; fi
+  local records
+  records=$(mktemp) || return 2
+  trap 'rm -f "$records"' EXIT
+  while IFS=$'\t' read -r id name; do
+    out=$(jq -c --arg tag "proxy-$id" '.outbounds[] | select(.tag == $tag)' "$XRAY_CFG")
+    eu=$(diagnostic_xray_probe "$DIAG_TARGET" 204 <<<"$out") || bad=1
+    # Используем тот же XHTTP-профиль, что выдаётся клиенту, включая UUID маршрута.
+    out=$(jq -c --argjson id "$id" --arg uuid "$uuid" "$BRIDGE_COMMON"'
+      [.[].outbounds[] | select(.streamSettings.network == "xhttp" and .settings.vnext[0].users[0].id == route_uuid($uuid;$id))] | first // empty' <<<"$profiles")
+    full=$(diagnostic_xray_probe "$DIAG_TARGET" 204 <<<"$out") || bad=1
+    jq -nc --argjson id "$id" --arg name "$name" --argjson eu "$eu" --argjson route "$full" \
+      '{id:$id,name:$name,eu_exit:$eu,ru_to_eu:$route}' >>"$records" || return 2
+  done < <(jq -r '.[] | [.id,.name] | @tsv' <<<"$selected")
+  if ((json)); then jq -s --argjson ingress "$ingress" '{version:1,ru_https:$ingress,nodes:.}' "$records"
+  else
+    printf 'RU, HTTPS-подписка: %s\n' "$([[ $ingress == true ]] && echo OK || echo ошибка)"
+    jq -r '"  [\(.id)] \(.name) · EU: \(.eu_exit.stage) · RU→EU: \(.ru_to_eu.stage)"' "$records"
+  fi
+  return "$bad"
+)
+
 cmd_node() {
   need_state
   [[ $(mode) == bridge ]] || die "Эта установка работает в прямом режиме. Для моста на RU-сервере без существующей установки autoXRAY запустите install.sh с доменом RU-сервера и хотя бы одной vless:// ссылкой EU-узла. Инструкция: https://github.com/cergo666/autoXRAY#мост-ru--eu"
@@ -2646,11 +2810,12 @@ cmd_node() {
         else [[ -r ${1:-} ]] || die "node ca <файл сертификата CA в формате PEM | off>"
              openssl x509 -in "$1" -noout 2>/dev/null || die "Файл не похож на сертификат PEM: $1"
              st_edit --arg f "$(readlink -f "$1")" '.tls.ca_file = $f'; locked apply_or_die; ok "✅ Узлы EU проверяются и по CA из $1"; fi ;;
+    check) node_check "$@" ;;
     list|ls) section "🔀 Узлы моста (EU)"
              printf '%b   %s %s %s %s%b\n' "$DIM" "$(pad ID 4)" "$(pad УЗЕЛ 22)" "$(pad АДРЕС 32)" ТРАНСПОРТ "$NC"
              jq -r '.nodes[] | [(.id | tostring), .name, "\(.addr):\(.port)", "\(.type)/\(.security)"] | @tsv' "$STATE" \
                | while IFS=$'\t' read -r id name addr tr; do printf ' 🇪🇺 %s %b%s%b %s %s\n' "$(pad "$id" 4)" "$BOLD" "$(pad "$name" 22)" "$NC" "$(pad "$addr" 32)" "$tr"; done ;;
-    *) die "node: add <vless://...> | del <имя|id> | ca <файл|off> | list" ;;
+    *) die "node: add <vless://...> | del <имя|id> | ca <файл|off> | list | check [id|имя] [--json]" ;;
   esac
 }
 

@@ -98,7 +98,19 @@ start_target() {
     # nested `(cd ... && nohup ... &)` could obscure startup failures.
     (
         cd /srv/target || exit 1
-        exec python3 -u -m http.server 8080 --bind 93.184.216.34
+        exec python3 -u - <<'PYTHON'
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+class Handler(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/generate_204":
+            self.send_response(204)
+            self.end_headers()
+        else:
+            super().do_GET()
+
+ThreadingHTTPServer(("93.184.216.34", 8080), Handler).serve_forever()
+PYTHON
     ) >/tmp/target.out 2>&1 &
     local target_pid i
     target_pid=$!
