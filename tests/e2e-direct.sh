@@ -461,7 +461,7 @@ check "конфиг без списка geosite, которого нет в ге
   autoxray init --domain g.test --user u1 >/dev/null && autoxray render >/dev/null 2>&1
   jq -e "[.routing.rules[] | .domain? // empty] | flatten | (index(\"geosite:win-spy\") == null) and (index(\"geosite:category-ads\") != null)" $d/x.json'
 check "firewall --dry-run" autoxray firewall --dry-run
-printf '%s\n' '[ -n "$TERM" ] && [ "$TERM" != dumb ] || { echo "нет TERM" >&2; exit 2; }' '[ "$1" = install-geodata ] && touch /tmp/geo.called' > /tmp/fake-installer.sh
+printf '%s\n' '[ -n "$TERM" ] && [ "$TERM" != dumb ] || { echo "нет TERM" >&2; exit 2; }' '[ "$1" = update-geodata ] && touch /tmp/geo.called' > /tmp/fake-installer.sh
 fake_geo_installer_sha=$(sha256sum /tmp/fake-installer.sh | cut -d' ' -f1)
 rm -f /tmp/geo.called
 env -u TERM AX_XRAY_INSTALLER=file:///tmp/fake-installer.sh AX_XRAY_INSTALLER_SHA256="$fake_geo_installer_sha" autoxray geo-update --quiet && [ -e /tmp/geo.called ] && pass "geo-update из cron (без TERM) вызывает проверенный установщик" || fail "geo-update без TERM"

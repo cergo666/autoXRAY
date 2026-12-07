@@ -4024,7 +4024,7 @@ cmd_geo_update() {
   local quiet=0 dir=${XRAY_LOCATION_ASSET:-/usr/local/share/xray} before after
   [[ ${1:-} == --quiet ]] && quiet=1
   before=$(cat "$dir"/geoip.dat "$dir"/geosite.dat 2>/dev/null | md5sum)
-  xray_installer install-geodata >/dev/null 2>&1 \
+  xray_installer update-geodata >/dev/null 2>&1 \
     || { [[ $quiet == 1 ]] || die "Не удалось обновить гео-данные (нет доступа к GitHub?)"; bot_notify "🗺 Не удалось обновить гео-данные (geoip, geosite). Проверьте: <code>autoxray geo-update</code>"; return 1; }
   after=$(cat "$dir"/geoip.dat "$dir"/geosite.dat 2>/dev/null | md5sum)
   if [[ $before != "$after" ]]; then svc restart xray; [[ $quiet == 1 ]] || ok "🗺 Гео-данные обновлены, Xray перезапущен."
