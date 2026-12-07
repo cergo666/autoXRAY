@@ -10,6 +10,8 @@ echo "127.0.0.1 $DOMAIN" >> /etc/hosts
 step "Подготовка: TLS, CLI, цель за пределами сервера"
 setup_tls "$DOMAIN"
 install_cli
+XRAY_VERSION_UNDER_TEST=$(xray version | awk 'NR == 1 {print "v" $2}')
+[[ $XRAY_VERSION_UNDER_TEST =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
 start_target
 check "цель отвечает напрямую" curl -fsS --noproxy "*" --max-time 5 http://93.184.216.34:8080/ok.txt
 
@@ -18,7 +20,7 @@ mkdir -p "$WEB"
 AX_AUTH=/auth/session
 bash /opt/autoxray/templates/gen_page.sh "$WEB" "$AX_AUTH" >/dev/null
 check "gen_page создал index.html" test -s "$WEB/index.html"
-autoxray init --domain "$DOMAIN" --fp chrome --xhttp-path xh7k2m --auth-path "$AX_AUTH" --web "$WEB" --user alice --xray-version v26.10.31 \
+autoxray init --domain "$DOMAIN" --fp chrome --xhttp-path xh7k2m --auth-path "$AX_AUTH" --web "$WEB" --user alice --xray-version "$XRAY_VERSION_UNDER_TEST" \
     || fail "init"
 autoxray user add bob --limit 0.000001 || fail "user add bob"
 check "render без ошибок" autoxray render
@@ -428,7 +430,7 @@ exit 23
 INSTALLER
 fake_installer_sha=$(sha256sum /tmp/xray-installer-permissions-test.sh | cut -d' ' -f1)
 if AX_XRAY_USER=xray AX_API=file:///tmp/ax-api AX_XRAY_INSTALLER=file:///tmp/xray-installer-permissions-test.sh AX_XRAY_INSTALLER_SHA256="$fake_installer_sha" \
-    autoxray core update v26.10.31 --yes >/tmp/core-update-permissions.log 2>&1; then
+    autoxray core update "$XRAY_VERSION_UNDER_TEST" --yes >/tmp/core-update-permissions.log 2>&1; then
     grep -q 'Установщик сообщил об ошибке запуска до исправления прав' /tmp/core-update-permissions.log \
       && pass "ошибка установщика восстановлена после проверки версии и прав" || fail "нет сообщения о восстановленном старте"
     [ "$(stat -c '%U:%G:%a' /usr/local/bin/xray)" = root:root:755 ] \
