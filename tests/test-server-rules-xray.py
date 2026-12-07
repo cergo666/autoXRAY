@@ -128,7 +128,13 @@ def main():
                 private = fetch(port, PRIVATE, target.server_port)
                 if private.returncode == 0 or target.requests != 1:
                     raise AssertionError("Allowed hostname reached the private target")
-                if f"blocked target: tcp:127.0.0.1:{target.server_port}" not in log.read_text(encoding="utf-8"):
+                destination = f"tcp:127.0.0.1:{target.server_port}"
+                messages = (
+                    f"blocked target: {destination}",
+                    f"target blocked by a finalrule: {destination}",
+                )
+                log_text = log.read_text(encoding="utf-8")
+                if not any(message in log_text for message in messages):
                     raise AssertionError("Xray did not block the destination in Freedom")
                 if args.public_target:
                     public = fetch(port, PUBLIC, 8080)
