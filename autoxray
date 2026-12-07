@@ -173,6 +173,16 @@ active_names() { jq_state -r "$JQ_DEFS"'.users[] | select(status(.) == "active")
 
 # ------------------------------------------------------------ конфиг Xray
 
+MASQUE_OUTBOUND_JQ=$(cat <<'JQ'
+def masque_out($W):
+  {tag: "warp", protocol: "masque",
+   settings: {address: $W.masque.endpoint, port: 443},
+   streamSettings: {network: "masque", security: "tls",
+     tlsSettings: {serverName: "consumer-masque.cloudflareclient.com", alpn: [(if $W.transport == "masque-h2" then "h2" else "h3" end)]},
+     masqueSettings: {warp: {privateKey: $W.masque.privateKey, publicKey: $W.masque.publicKey, address: $W.masque.address}}}};
+JQ
+)
+
 XRAY_JQ=$(cat <<'JQ'
 def used($u): (($t[0][$u.name].up // 0) + ($t[0][$u.name].down // 0));
 def active($u): $u.enabled and ($u.expire == 0 or $u.expire > $now) and ($u.limit == 0 or used($u) < $u.limit);
@@ -264,16 +274,9 @@ $s[0] as $S
         {tag: "block", protocol: "blackhole"},
         {tag: "block-bt", protocol: "blackhole"}
       ]
-      + (if $W.registered == true and $W.transport == "masque" and ($W.masque // null) != null then [{
-          tag: "warp", protocol: "masque",
-          settings: {address: $W.masque.endpoint, port: 443},
-          streamSettings: {
-            network: "masque", security: "tls",
-            tlsSettings: {serverName: "consumer-masque.cloudflareclient.com", alpn: ["h3"]},
-            masqueSettings: {warp: {privateKey: $W.masque.privateKey, publicKey: $W.masque.publicKey, address: $W.masque.address}}
-          }
-        }]
-        elif $W.registered == true then [{
+      + (if $W.registered == true and ($W.transport == "masque" or $W.transport == "masque-h2")
+              and ($W.masque // null) != null then [masque_out($W)]
+        elif ($W.secretKey // "") != "" then [{
           tag: "warp", protocol: "wireguard",
           settings: {
             secretKey: $W.secretKey,
@@ -449,7 +452,7 @@ geo_missing() {
 }
 
 render_xray_json() {
-  local source=${1:-$STATE} prog="$SERVER_COMMON"$'\n'"$XRAY_JQ"
+  local source=${1:-$STATE} prog="$SERVER_COMMON"$'\n'"$MASQUE_OUTBOUND_JQ"$'\n'"$XRAY_JQ"
   [[ $(jq -r '.mode // "direct"' "$source") == bridge ]] && prog="$SERVER_COMMON"$'\n'"$BRIDGE_COMMON"$'\n'"$BRIDGE_JQ"
   [[ -f $BANS ]] || echo '[]' >"$BANS"
   # ключи-заглушки (когда активных пользователей нет) постоянны: иначе каждый render менял бы конфиг и перезапускал Xray
@@ -2869,10 +2872,11 @@ warp_register() {
 }
 
 # ---- WARP через MASQUE (экспериментально)
-# MASQUE это CONNECT-IP поверх HTTP/3 на 443: выглядит как обычный HTTPS и не зависит от UDP-порта 2408, на котором часто режут WireGuard.
+# WARP MASQUE использует CONNECT-IP поверх H3 (UDP) или H2 (TCP) на порту 443.
 # Регистрация идёт так же, как у приложения WARP для Android (устройство регистрируется, затем для него заводится ключ ECDSA P-256).
-# Хранится отдельно от WireGuard-профиля (.warp.masque), переключение: autoxray warp transport masque|wireguard.
-WARP_MASQUE_API="https://api.cloudflareclient.com/v0a4471"
+# Хранится отдельно от WireGuard-профиля (.warp.masque), переключение: autoxray warp transport masque|masque-h2|wireguard.
+# Адрес API и поля регистрации сверены с WarpScout v0.19.0 (MIT).
+WARP_MASQUE_API="https://api.devices.cloudflare.com/v0a4471"
 
 curl_masque() { # METHOD PATH ТОКЕН ТЕЛО
   local auth=()
@@ -2883,18 +2887,21 @@ curl_masque() { # METHOD PATH ТОКЕН ТЕЛО
 
 warp_register_masque() {
   command -v openssl >/dev/null || die "Нужен openssl"
-  local kf host wgpub resp id token ecpub enrolled peer v4 v6 ep pem tmp
-  tmp=$(mktemp); kf=$tmp.wg
+  local kf host wgpub resp id token ecpub enrolled peer v4 v6 ep pem tmp serial
+  tmp=$(mktemp -d) || die "Не удалось создать временный каталог для ключей MASQUE."
+  kf=$tmp/wg.pem
   openssl genpkey -algorithm X25519 -out "$kf" 2>/dev/null && wgpub=$(openssl pkey -in "$kf" -pubout -outform DER 2>/dev/null | tail -c 32 | base64 -w0)
-  rm -f "$kf"
-  [[ -n ${wgpub:-} ]] || { rm -f "$tmp"; die "openssl не умеет X25519"; }
-  kf=$tmp.ec
-  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$kf" 2>/dev/null || { rm -f "$tmp" "$kf"; die "openssl не умеет ECDSA P-256"; }
+  [[ -n ${wgpub:-} ]] || { rm -rf "$tmp"; die "openssl не умеет X25519"; }
+  kf=$tmp/ec.pem
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$kf" 2>/dev/null || { rm -rf "$tmp"; die "openssl не умеет ECDSA P-256"; }
   pem=$(<"$kf"); ecpub=$(openssl pkey -in "$kf" -pubout -outform DER 2>/dev/null | base64 -w0)
-  rm -f "$tmp" "$kf"
+  rm -rf "$tmp"
   host=$(hostname 2>/dev/null | tr -cd 'A-Za-z0-9._-' | head -c 30); host=${host:-autoxray}
 
-  resp=$(curl_masque POST reg "" "$(jq -nc --arg k "$wgpub" --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" --arg n "$host" '{key: $k, tos: $t, type: "PC", model: "autoxray", name: $n}')") \
+  serial=$(openssl rand -base64 8) || die "Не удалось создать идентификатор устройства."
+  resp=$(curl_masque POST reg "" "$(jq -nc --arg k "$wgpub" --arg t "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" --arg serial "$serial" '
+    {key:$k, tos:$t, model:"PC", install_id:"", fcm_token:"", serial_number:$serial,
+     os_version:"10", key_type:"curve25519", tunnel_type:"wireguard", locale:"en_US"}')") \
     || die "Cloudflare не ответил на регистрацию MASQUE (сеть или блокировка API)."
   id=$(jq -r '(.result // .) | .id // empty' <<<"$resp"); token=$(jq -r '(.result // .) | .token // empty' <<<"$resp")
   [[ -n $id && -n $token ]] || die "Cloudflare отклонил регистрацию MASQUE: $(jq -c '.errors // .' <<<"$resp" 2>/dev/null | sed -E 's/"(token|key|secret)[A-Za-z]*":"[^"]*"/"\1":"<скрыто>"/Ig' | head -c 300)"
@@ -2902,10 +2909,11 @@ warp_register_masque() {
   enrolled=$(curl_masque PATCH "reg/$id" "$token" "$(jq -nc --arg k "$ecpub" --arg n "$host" '{key: $k, key_type: "secp256r1", tunnel_type: "masque", name: $n}')") \
     || die "Cloudflare не принял ключ MASQUE для устройства (формат API мог измениться)."
   peer=$(jq -r '(.result // .) | .config.peers[0].public_key // empty' <<<"$enrolled")
-  ep=$(jq -r '(.result // .) | .config.peers[0].endpoint.v4 // empty' <<<"$enrolled"); ep=${ep%:*}
+  ep=$(jq -r '(.result // .) | .config.peers[0].endpoint.v4 // empty' <<<"$enrolled")
+  ep=${ep%:*}; ep=${ep:-162.159.198.2}
   v4=$(jq -r '(.result // .) | .config.interface.addresses.v4 // empty' <<<"$enrolled")
   v6=$(jq -r '(.result // .) | .config.interface.addresses.v6 // empty' <<<"$enrolled")
-  [[ -n $peer && -n $ep && -n $v4 ]] || die "В ответе Cloudflare нет ключа точки, адреса или IPv4 туннеля: формат API мог измениться."
+  [[ -n $peer && -n $v4 ]] || die "В ответе Cloudflare нет ключа точки или IPv4 туннеля: формат API мог измениться."
 
   st_edit --arg pem "$pem" --arg pub "$peer" --arg ep "$ep" --arg v4 "$v4" --arg v6 "$v6" --arg id "$id" --arg tk "$token" '
     .warp = ((.warp // {}) + {registered: true, masque: {privateKey: $pem, publicKey: $pub, endpoint: $ep, address: ([$v4] + (if $v6 != "" then [$v6] else [] end)), deviceId: $id, deviceToken: $tk}})
@@ -2917,13 +2925,13 @@ warp_register_masque() {
 warp_trace_ok() {
   local su sp i; su=$(st .socks.user); sp=$(st .socks.pass)
   for i in 1 2 3; do
-    "$CURL" -fsS --max-time "${AX_WARP_TRACE_TIMEOUT:-15}" --socks5-hostname "$su:$sp@127.0.0.1:10443" https://one.one.one.one/cdn-cgi/trace 2>/dev/null | grep -qE '^warp=(on|plus)' && return 0
+    "$CURL" --noproxy "" -fsS --max-time "${AX_WARP_TRACE_TIMEOUT:-15}" --socks5-hostname "$su:$sp@127.0.0.1:10443" https://one.one.one.one/cdn-cgi/trace 2>/dev/null | grep -qE '^warp=(on|plus)' && return 0
     sleep "${AX_WARP_TRACE_GAP:-3}"
   done
   return 1
 }
 
-warp_masque_on() { [[ $(st '.warp.transport // "wireguard"') == masque ]]; }
+warp_masque_on() { [[ $(st '.warp.transport // "wireguard"') =~ ^masque(-h2)?$ ]]; }
 warp_need_wg() { ! warp_masque_on || die "Сейчас WARP работает через MASQUE: адрес точки выдаёт Cloudflare, сканировать и подбирать нечего. Вернуться на WireGuard: autoxray warp transport wireguard"; }
 
 # Кандидаты на endpoint: порты WARP бывают закрыты провайдером выборочно (список можно задать через AX_WARP_CANDIDATES)
@@ -3137,34 +3145,45 @@ WARP_PORT_BASE=10900
 
 warp_probe_hosts() { local h; h=$(st '(.warp.probe_hosts // []) | join(" ")'); echo "${h:-$WARP_PROBE_HOSTS_DEFAULT}"; }
 
-# warp_probe_port <endpoint> <порт socks> <файл> — проверка одного endpoint'а через уже запущенный тестовый Xray:
-# сначала trace Cloudflare (проверка WARP, узел, страна), затем отклик каждого сайта из warp_probe_hosts.
-# Пишет строку «оценка<TAB>endpoint<TAB>узел<TAB>страна<TAB>ответили<TAB>всего<TAB>trace мс<TAB>мс по сайтам»;
-# оценка = средний отклик сайтов; если ни один сайт не ответил, 10000 + trace (такой endpoint всегда ниже остальных).
+# Строка отчёта: оценка, endpoint, colo, loc, успехи, всего, trace мс, мс по сайтам, HTTP-коды, статус.
 warp_probe_port() {
-  local ep=$1 port=$2 out=$3 body t trace_ms colo loc h r code tt n=0 ok=0 sum=0 ms_list="" score
-  body=$(mktemp)
-  t=$("$CURL" -fsS --max-time 6 -o "$body" -w '%{time_total}' --socks5-hostname "127.0.0.1:$port" https://one.one.one.one/cdn-cgi/trace 2>/dev/null) \
-    && grep -qE '^warp=(on|plus)' "$body" || { rm -f "$body"; return 0; }
-  trace_ms=$(awk -v t="$t" 'BEGIN {printf "%d", t * 1000}'); colo=$(sed -n 's/^colo=//p' "$body"); loc=$(sed -n 's/^loc=//p' "$body"); rm -f "$body"
-  for h in $(warp_probe_hosts); do
+  local ep=$1 port=$2 out=$3 body t trace_ms colo loc h r code tt n=0 ok=0 sum=0 ms_list="" codes="" score
+  body=$(mktemp) || return 1
+  if ! t=$("$CURL" --noproxy "" -fsS --max-time 6 -o "$body" -w '%{time_total}' --socks5-hostname "127.0.0.1:$port" https://one.one.one.one/cdn-cgi/trace 2>/dev/null); then
+    printf '10000\t%s\t?\t?\t0\t0\t-\t-\t-\ttrace_failed\n' "$ep" >"$out"
+    rm -f "$body"; return
+  fi
+  if ! grep -qE '^warp=(on|plus)$' "$body"; then
+    printf '10000\t%s\t?\t?\t0\t0\t-\t-\t-\twarp_not_confirmed\n' "$ep" >"$out"
+    rm -f "$body"; return
+  fi
+  trace_ms=$(ms_of "$t")
+  colo=$(sed -nE 's/^colo=([A-Za-z0-9]+)$/\1/p' "$body" | head -n1)
+  loc=$(sed -nE 's/^loc=([A-Za-z0-9]+)$/\1/p' "$body" | head -n1)
+  rm -f "$body"
+  for h in ${WARP_SCAN_HOSTS:-$(warp_probe_hosts)}; do
     n=$((n + 1))
-    r=$("$CURL" -sS -o /dev/null --max-time 6 -w '%{http_code} %{time_total}' --socks5-hostname "127.0.0.1:$port" "https://$h/" 2>/dev/null)
+    r=$("$CURL" --noproxy "" -sS -o /dev/null --max-time 6 -w '%{http_code} %{time_total}' --socks5-hostname "127.0.0.1:$port" "https://$h/" 2>/dev/null) || r="000 0"
     code=${r%% *}; tt=${r##* }
-    if [[ -n $code && $code != 000 ]]; then
-      ok=$((ok + 1)); tt=$(awk -v t="$tt" 'BEGIN {printf "%d", t * 1000}'); sum=$((sum + tt)); ms_list+="${ms_list:+,}$tt"
+    codes+="${codes:+,}${code:-000}"
+    if [[ $code =~ ^[1-5][0-9][0-9]$ ]]; then
+      tt=$(ms_of "$tt"); ms_list+="${ms_list:+,}$tt"
+      if [[ $code =~ ^[23] ]]; then ok=$((ok + 1)); sum=$((sum + tt)); fi
     else ms_list+="${ms_list:+,}-"; fi
   done
-  if [[ $ok -gt 0 ]]; then score=$((sum / ok)); else score=$((10000 + trace_ms)); fi
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$score" "$ep" "${colo:-?}" "${loc:-?}" "$ok" "$n" "$trace_ms" "$ms_list" >"$out"
+  if ((ok > 0)); then score=$((sum / ok)); else score=$((10000 + trace_ms)); fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$score" "$ep" "${colo:-?}" "${loc:-?}" "$ok" "$n" "$trace_ms" "${ms_list:--}" "${codes:--}" "$([[ $ok -gt 0 ]] && echo reachable || echo sites_failed)" >"$out"
 }
 
 # warp_probe_batch <каталог> <префикс> — endpoint'ы из stdin (до WARP_BATCH штук). Один тестовый Xray на всю пачку:
 # у каждого endpoint свой локальный socks-порт и свой outbound, поэтому пачка проверяется параллельно.
-warp_probe_batch() {
-  local dir=$1 prefix=$2 eps=() i n cfg pid k pids=()
+warp_probe_batch() (
+  local dir=$1 prefix=$2 eps=() i n cfg pid="" k ready=0 pids=()
   mapfile -t eps; n=${#eps[@]}; [[ $n -gt 0 ]] || return 0
-  cfg=$(mktemp --suffix=.json)
+  cfg=$(mktemp --suffix=.json) || return 1
+  trap 'if [[ -n $pid ]]; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; fi; rm -f "$cfg"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   printf '%s\n' "${eps[@]}" | jq -Rn --slurpfile s "$STATE" --argjson base "$WARP_PORT_BASE" '
     [inputs] as $eps | $s[0].warp as $W | {
       log: {loglevel: "none"},
@@ -3173,18 +3192,27 @@ warp_probe_batch() {
         secretKey: $W.secretKey, address: $W.address,
         peers: [{publicKey: $W.peerPublicKey, allowedIPs: ["0.0.0.0/0", "::/0"], endpoint: $eps[$i]}],
         mtu: 1280, reserved: $W.reserved, noKernelTun: true, domainStrategy: "ForceIP"}}],
-      routing: {rules: [range(0; $eps | length) as $i | {inboundTag: ["in-\($i)"], outboundTag: "w-\($i)"}]}}' >"$cfg"
+      routing: {rules: [range(0; $eps | length) as $i | {inboundTag: ["in-\($i)"], outboundTag: "w-\($i)"}]}}' >"$cfg" || return 1
   xray run -c "$cfg" >/dev/null 2>&1 9>&- 8>&- &
   pid=$!
-  for k in $(seq 1 25); do ss -ltn 2>/dev/null | grep -q "127.0.0.1:$((WARP_PORT_BASE + n - 1)) " && break; sleep 0.2; done
+  for k in $(seq 1 25); do
+    kill -0 "$pid" 2>/dev/null || break
+    if ss -H -ltnp "sport = :$((WARP_PORT_BASE + n - 1))" | grep -Fq "pid=$pid,"; then ready=1; break; fi
+    sleep 0.2
+  done
+  if (( ! ready )); then
+    for ((i = 0; i < n; i++)); do
+      printf '10000\t%s\t?\t?\t0\t0\t-\t-\t-\txray_start_failed\n' "${eps[i]}" >"$dir/row.$prefix.$i"
+    done
+    return 0
+  fi
   for ((i = 0; i < n; i++)); do
     warp_probe_port "${eps[i]}" $((WARP_PORT_BASE + i)) "$dir/row.$prefix.$i" 9>&- 8>&- &
     pids+=($!)
     if (( ${#pids[@]} >= 24 )); then wait "${pids[@]}"; pids=(); fi
   done
-  [[ ${#pids[@]} -gt 0 ]] && wait "${pids[@]}"
-  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$cfg"
-}
+  if ((${#pids[@]})); then wait "${pids[@]}"; fi
+)
 
 # Кандидаты: quick (по одному адресу из каждого диапазона), more (по 20), all (все адреса диапазонов), ports (запасные порты)
 warp_scan_candidates() {
@@ -3198,124 +3226,241 @@ warp_scan_candidates() {
   esac
 }
 
-# warp_rank <только узлы> <кроме узлов> — читает TSV из stdin, лучшие (с наименьшей оценкой) сверху
-warp_rank() {
-  awk -F'\t' -v inc="${1:-}" -v exc="${2:-}" 'BEGIN { n = split(inc, I, ","); m = split(exc, E, ",") }
-    { keep = (inc == "") ? 1 : 0
-      for (i = 1; i <= n; i++) if ($3 == I[i]) keep = 1
-      for (i = 1; i <= m; i++) if (exc != "" && $3 == E[i]) keep = 0
-      if (keep) print }' | sort -t$'\t' -k1,1n
+# IPv6: ограниченная выборка из двух пулов WarpScout. Формат [адрес]:порт нужен Xray.
+warp_ipv6_candidates() {
+  local depth=$1 p i count=1
+  case $depth in more) count=20 ;; all) count=256 ;; esac
+  for p in 2606:4700:d0 2606:4700:d1; do
+    for ((i = 0; i < count; i++)); do
+      printf '[%s:0:%x:%x:%x:%x]:2408\n' "$p" "$RANDOM" "$RANDOM" "$RANDOM" "$RANDOM"
+    done
+  done
 }
 
-# warp_scan [--depth quick|more|all] [--list "a:1 b:2"] [--colo A,B] [--exclude-colo C,D]
-# Результат в WARP_SCAN_RESULT (TSV, лучшие сверху). Глубина по умолчанию берётся из настроек (warp.depth).
+warp_rank() {
+  awk -F'\t' -v inc="${1:-}" -v exc="${2:-}" 'BEGIN { n = split(toupper(inc), I, ","); m = split(toupper(exc), E, ",") }
+    NF >= 5 {
+      keep = (inc == "")
+      for (i = 1; i <= n; i++) if (toupper($3) == I[i]) keep = 1
+      for (i = 1; i <= m; i++) if (toupper($3) == E[i]) keep = 0
+      if (keep && $5 > 0) printf "%.6f\t%s\n", ($6 > 0 ? $5 / $6 : 1), $0
+    }' | LC_ALL=C sort -t$'\t' -k1,1nr -k2,2n -k3,3 | cut -f2-
+}
+
 WARP_SCAN_RESULT=""
+WARP_SCAN_REPORT=""
+WARP_SCAN_INCLUDE=""
+WARP_SCAN_EXCLUDE=""
+WARP_SCAN_HOSTS=""
 warp_scan() {
-  local depth="" inc="" exc="" list="" dir phases phase cands=() i total nb b
-  while (($#)); do case $1 in --depth) depth=${2:-}; shift ;; --full) depth="more" ;; --list) list=${2:-}; shift ;; --colo) inc=${2:-}; shift ;; --exclude-colo) exc=${2:-}; shift ;; esac; shift; done
-  WARP_CHOSEN=""
-  [[ $depth =~ ^(quick|more|all)$ ]] || depth=$(st '.warp.depth // "quick"')
-  if [[ -n ${AX_WARP_FAKE_RESULTS:-} ]]; then   # подмена результатов для тестов
-    WARP_SCAN_RESULT=$(warp_rank "$inc" "$exc" <"$AX_WARP_FAKE_RESULTS"); [[ -n $WARP_SCAN_RESULT ]]; return
+  local depth="" inc exc list="" family=4 sweep=0 dir phase cands=() i total nb b ep port
+  inc=$(st '.warp.scan_policy.include // empty'); exc=$(st '.warp.scan_policy.exclude // empty')
+  while (($#)); do
+    case $1 in
+      --depth|--list|--colo|--exclude-colo)
+        [[ -n ${2:-} && $2 != --* ]] || { warn "Для $1 нужно значение."; return 2; }
+        case $1 in --depth) depth=$2 ;; --list) list=$2 ;; --colo) inc=$2 ;; --exclude-colo) exc=$2 ;; esac
+        shift ;;
+      --full) depth="more" ;;
+      --ipv6|-6) family=6 ;;
+      --sweep-ports) sweep=1 ;;
+      *) warn "Неизвестный параметр WARP: $1"; return 2 ;;
+    esac
+    shift
+  done
+  WARP_CHOSEN=""; WARP_SCAN_RESULT=""; WARP_SCAN_REPORT=""; WARP_SOAK_RESULT=""
+  [[ $inc != any ]] || inc=""; [[ $exc != none ]] || exc=""
+  WARP_SCAN_INCLUDE=$inc; WARP_SCAN_EXCLUDE=$exc
+  WARP_SCAN_HOSTS=$(warp_probe_hosts)
+  depth=${depth:-$(st '.warp.depth // "quick"')}
+  [[ $depth =~ ^(quick|more|all)$ ]] || { warn "Глубина: quick, more или all."; return 2; }
+  if [[ -n ${AX_WARP_FAKE_RESULTS:-} ]]; then
+    WARP_SCAN_REPORT=$(cat "$AX_WARP_FAKE_RESULTS")
+    WARP_SCAN_RESULT=$(warp_rank "$inc" "$exc" <<<"$WARP_SCAN_REPORT")
+    [[ -n $WARP_SCAN_RESULT ]]; return
   fi
   command -v xray >/dev/null 2>&1 || { warn "xray не найден"; return 2; }
-  exec 8>"$AX_ETC/.scan.lock"; flock -n 8 || { warn "Сканирование уже идёт."; return 3; }
-  dir=$(mktemp -d); : >"$dir/all"; WARP_SCAN_RESULT=""
-  if [[ -n $list ]]; then phases="list"; else phases="$depth ports"; fi
-  for phase in $phases; do
-    [[ $phase == ports && -s $dir/all ]] && continue     # запасные порты нужны, только если основной ничего не нашёл
-    if [[ $phase == list ]]; then mapfile -t cands < <(tr ' ' '\n' <<<"$list" | awk 'NF && !seen[$0]++')
-    else mapfile -t cands < <(warp_scan_candidates "$phase"); fi
-    [[ ${#cands[@]} -gt 0 ]] || continue
-    total=${#cands[@]}; nb=$(( (total + WARP_BATCH - 1) / WARP_BATCH )); b=0
-    echo -e " 🔎 ${DIM}Проверяю $total endpoint'ов ($phase), тест: $(warp_probe_hosts)${NC}"
+  exec 8>"$AX_ETC/.scan.lock"
+  flock -n 8 || { exec 8>&-; warn "Сканирование уже идёт."; return 3; }
+  dir=$(mktemp -d) || { exec 8>&-; return 2; }
+  if [[ -n $list ]]; then
+    mapfile -t cands < <(tr ' ' '\n' <<<"$list" | awk 'NF && !seen[$0]++')
+  elif ((family == 6)) && [[ -z ${AX_WARP_CANDIDATES:-} ]]; then
+    mapfile -t cands < <({ st '.warp.endpoint // empty' | awk '/^\[/'; warp_ipv6_candidates "$depth"; } | awk 'NF && !seen[$0]++')
+  else
+    mapfile -t cands < <(warp_scan_candidates "$depth")
+  fi
+  if ((sweep)); then
+    mapfile -t cands < <(
+      for ep in "${cands[@]}"; do
+        printf '%s\n' "$ep"
+        for port in 2408 500 1701 4500; do printf '%s:%s\n' "${ep%:*}" "$port"; done
+      done | awk '!seen[$0]++'
+    )
+  fi
+  for phase in primary fallback; do
+    if [[ $phase == fallback ]]; then
+      [[ -z $WARP_SCAN_RESULT && -z $list && $family == 4 && $sweep == 0 ]] || break
+      mapfile -t cands < <(warp_scan_candidates ports)
+    fi
+    total=${#cands[@]}; ((total > 0)) || continue
+    nb=$(( (total + WARP_BATCH - 1) / WARP_BATCH )); b=0
+    printf 'Проверяю %d endpoint, фаза %s.\n' "$total" "$phase" >&2
     for ((i = 0; i < total; i += WARP_BATCH)); do
       b=$((b + 1))
       printf '%s\n' "${cands[@]:i:WARP_BATCH}" | warp_probe_batch "$dir" "$phase.$b"
-      [[ $nb -gt 1 ]] && printf '\r    пачка %d из %d, рабочих пока: %d   ' "$b" "$nb" "$(cat "$dir"/row.* 2>/dev/null | wc -l)"
+      [[ $nb -le 1 ]] || printf '  Пачка %d из %d\n' "$b" "$nb" >&2
     done
-    [[ $nb -gt 1 ]] && echo
-    cat "$dir"/row."$phase".* >>"$dir/all" 2>/dev/null
+    WARP_SCAN_REPORT=$(cat "$dir"/row.* 2>/dev/null)
+    WARP_SCAN_RESULT=$(warp_rank "$inc" "$exc" <<<"$WARP_SCAN_REPORT")
   done
   exec 8>&-
-  WARP_SCAN_RESULT=$(warp_rank "$inc" "$exc" <"$dir/all"); rm -rf "$dir"
+  rm -rf "$dir"
   [[ -n $WARP_SCAN_RESULT ]]
+}
+
+warp_scan_json() {
+  local hosts
+  hosts=$(jq -Rc 'split(" ") | map(select(length > 0))' <<<"$WARP_SCAN_HOSTS")
+  jq -Rn --argjson hosts "$hosts" --arg best "$(head -n1 <<<"$WARP_SCAN_RESULT" | cut -f2)" \
+    --rawfile ranked <(printf '%s' "$WARP_SCAN_RESULT") --arg chosen "$WARP_CHOSEN" --rawfile soak <(printf '%s' "$WARP_SOAK_RESULT") '
+    def num: tonumber? // null;
+    def optional: select(. != "?" and length > 0) // null;
+    def rows($s): $s | split("\n") | map(select(length > 0) | split("\t"));
+    (rows($ranked) | map(.[1])) as $eligible |
+    {version: 1, transport: "wireguard", at: now | floor,
+     best: ($best | optional), selected: ($chosen | optional),
+     stability: (rows($soak) | map({endpoint: .[0], successful: (.[1]|num), attempts: (.[2]|num),
+       failures: (.[3]|num), mean_ms: (.[4]|num), max_ms: (.[5]|num), handshake_retries: (.[6]|num)})),
+     results: [inputs | select(length > 0) | split("\t") | . as $row |
+       {endpoint: .[1], port: (.[1] | split(":") | last | num), colo: (.[2] | optional), exit_country: (.[3] | optional),
+        successful: (.[4] | num), attempted: (.[5] | num), trace_ms: (.[6] | num),
+        status: (.[9] // (if (.[4]|num) > 0 then "reachable" else "sites_failed" end)),
+        rank: ($eligible | index($row[1]) | if . == null then null else .+1 end),
+        sites: [range(0; ($hosts | length)) as $i |
+          {host: $hosts[$i], ms: (($row[7] // "" | split(","))[$i] | num),
+           http_status: (($row[8] // "" | split(","))[$i] | num | if . == 0 then null else . end)}
+          | . + {status: (if .http_status == null then (if .ms != null then "measured" elif ($row[5]|num) > 0 then "request_failed" else "not_tested" end)
+                           elif .http_status >= 200 and .http_status < 400 then "ok" else "http_error" end)}]}]} ' <<<"$WARP_SCAN_REPORT"
 }
 
 warp_scan_table() {
   local i=0 sc ep colo loc ok n _trc ms hosts h col m label arr
-  read -ra hosts <<<"$(warp_probe_hosts)"
+  read -ra hosts <<<"$WARP_SCAN_HOSTS"
   printf '%b   %s %s %s %s' "$DIM" "$(pad "#" 3)" "$(pad СРЕДНЯЯ 10)" "$(pad ENDPOINT 22)" "$(pad УЗЕЛ 5)"
   for h in "${hosts[@]}"; do printf '%s ' "$(pad "${h%%.*}" 8)"; done
-  printf '%s%b\n' СТРАНА "$NC"
-  while IFS=$'\t' read -r sc ep colo loc ok n _trc ms; do
+  printf '%s%b\n' "СТРАНА · САЙТЫ" "$NC"
+  while IFS=$'\t' read -r sc ep colo loc ok n _trc ms _codes _status; do
+    [[ -n $ep ]] || continue
     i=$((i + 1)); [[ $i -gt 10 ]] && break
-    if (( sc >= 10000 )); then label="RU ✘"; col=$RED
-    else label="$sc мс"; col=$GRN; (( sc > 250 )) && col=$YEL; (( sc > 600 )) && col=$RED; fi
+    label="$sc мс"; col=$GRN
+    (( sc > 250 )) && col=$YEL
+    (( sc > 600 )) && col=$RED
     printf ' %s %b%s%b %s %b%s%b ' "$(pad "$i" 3)" "$col" "$(pad "$label" 10)" "$NC" "$(pad "$ep" 22)" "$BOLD" "$(pad "$colo" 5)" "$NC"
+    local codes=() j code
     IFS=, read -ra arr <<<"$ms"
-    for m in "${arr[@]}"; do [[ $m == - ]] && printf '%b%s%b ' "$RED" "$(pad ✘ 8)" "$NC" || printf '%s ' "$(pad "$m мс" 8)"; done
-    printf '%s\n' "$loc"
+    IFS=, read -ra codes <<<"$_codes"
+    for j in "${!arr[@]}"; do
+      m=${arr[j]}; code=${codes[j]:-}
+      if [[ $m == - ]]; then printf '%b%s%b ' "$RED" "$(pad ✘ 8)" "$NC"
+      elif [[ $code =~ ^[45] ]]; then printf '%b%s%b ' "$YEL" "$(pad "$code" 8)" "$NC"
+      else printf '%s ' "$(pad "$m мс" 8)"; fi
+    done
+    printf '%s %s/%s\n' "$loc" "$ok" "$n"
   done <<<"$WARP_SCAN_RESULT"
+  if [[ -n $WARP_SCAN_REPORT ]]; then
+    printf '  Допущено %d из %d · причины отказа: --json\n' \
+      "$(awk 'NF {n++} END {print n+0}' <<<"$WARP_SCAN_RESULT")" \
+      "$(awk 'NF {n++} END {print n+0}' <<<"$WARP_SCAN_REPORT")"
+  fi
 }
 
-# Топ-15 найденных endpoint'ов сохраняется для ночной проверки
+# Топ-15 найденных endpoint сохраняется для ночной проверки.
+warp_top_json() {
+  head -n 15 <<<"$WARP_SCAN_RESULT" |
+    jq -Rn --argjson now "$(now)" '[inputs | split("\t") | {ep: .[1], ms: (.[0] | tonumber), colo: .[2], loc: .[3], ru_ok: (.[4] | tonumber), ru_n: (.[5] | tonumber), at: $now}]'
+}
+
 warp_save_top() {
   local top
-  top=$(head -n 15 <<<"$WARP_SCAN_RESULT" | jq -Rn --argjson now "$(now)" '[inputs | split("\t") | {ep: .[1], ms: (.[0] | tonumber), colo: .[2], loc: .[3], ru_ok: (.[4] | tonumber), ru_n: (.[5] | tonumber), at: $now}]')
+  top=$(warp_top_json) || return 1
   st_edit --argjson top "$top" '.warp.top = $top'
 }
 
-# Запоминает лучший (первый) endpoint из WARP_SCAN_RESULT и топ-15
 warp_apply_best() {
-  local best row ms colo
+  local best row ms colo top
   best=${WARP_CHOSEN:-$(head -n1 <<<"$WARP_SCAN_RESULT" | cut -f2)}
-  row=$(awk -F'\t' -v e="$best" '$2 == e' <<<"$WARP_SCAN_RESULT" | head -n1)
-  warp_save_top
-  if [[ -n $row ]]; then
-    ms=$(cut -f1 <<<"$row"); colo=$(cut -f3 <<<"$row")
-    st_edit --arg ep "$best" --arg c "$colo" --argjson ms "$ms" '.warp.endpoint = $ep | .warp.colo = $c | .warp.rtt = $ms'
-    echo -e " ⚡ ${BOLD}Выбран:${NC} ${GRN}$best${NC} ${DIM}(узел $colo, среднее $ms мс)${NC}"
-  else
-    st_edit --arg ep "$best" '.warp.endpoint = $ep'
-    echo -e " ⚡ ${BOLD}Выбран:${NC} ${GRN}$best${NC}"
-  fi
+  row=$(awk -F'\t' -v e="$best" '$2 == e {print; exit}' <<<"$WARP_SCAN_RESULT")
+  [[ -n $row ]] || return 1
+  ms=$(cut -f1 <<<"$row"); colo=$(cut -f3 <<<"$row")
+  top=$(warp_top_json) || return 1
+  st_edit --arg ep "$best" --arg c "$colo" --argjson ms "$ms" --argjson top "$top" --arg inc "$WARP_SCAN_INCLUDE" --arg exc "$WARP_SCAN_EXCLUDE" '
+    .warp.endpoint = $ep | .warp.colo = $c | .warp.rtt = $ms | .warp.top = $top
+    | .warp.scan_policy = {include:$inc,exclude:$exc}
+  ' || return 1
+  echo -e " ⚡ ${BOLD}Выбран:${NC} ${GRN}$best${NC} ${DIM}(узел $colo, среднее $ms мс)${NC}"
 }
 
 # Сканирование и выбор самого быстрого рабочего endpoint. Код 1: ни один не ответил.
 warp_pick_endpoint() {
   warp_scan || return 1
   warp_scan_table
-  warp_choose_stable || true
-  warp_apply_best
+  local rc=0
+  warp_choose_stable || rc=$?
+  [[ $rc != 2 ]] || { warn "Повторную проверку не прошёл ни один endpoint."; return 1; }
 }
 
 warp_log() { { tail -n 99 "$AX_ETC/warp-rescan.log" 2>/dev/null; echo "$(date '+%F %T') $*"; } >"$AX_ETC/warp-rescan.log.tmp" && mv "$AX_ETC/warp-rescan.log.tmp" "$AX_ETC/warp-rescan.log"; }
-warp_rescan_commit() { if [[ $1 == change ]]; then warp_apply_best >/dev/null; apply_or_die; else warp_save_top; fi; }
+warp_commit_endpoint() {
+  local previous
+  warp_masque_on && { warn "Транспорт WARP изменился во время сканирования."; return 1; }
+  previous=$(jq -c '.warp' "$STATE") || return 1
+  warp_apply_best || return 1
+  if (apply_xray) && { [[ $DRY == 1 || -n ${AX_WARP_FAKE_RESULTS:-} || $(st '.warp.enabled // false') != true ]] || warp_trace_ok; }; then
+    return 0
+  fi
+  st_edit --argjson previous "$previous" '.warp = $previous' && (apply_xray) || { warn "Восстановление прежнего WARP завершилось ошибкой."; return 1; }
+  warn "Новый endpoint не прошёл проверку, восстановлен предыдущий."
+  return 1
+}
 
 # Ночная проверка (cron): сначала проверяются сохранённые 15 лучших endpoint'ов. Если лучший из них медленнее порога
 # (по умолчанию 300 мс) или все недоступны, пересканируется весь набор нужной глубины и запоминается новый топ.
 # Endpoint меняется, только если он заметно лучше текущего (минус 10%), чтобы зря не перезапускать Xray.
 warp_rescan() { # [now]
-  local force=${1:-} thr cur tops mode=top best bsc cur_sc act=keep
+  local force=${1:-} thr cur tops mode=top best bsc cur_sc act=keep stable_rc=0 cur_ok best_ok
   if warp_masque_on; then [[ $force == now ]] && warn "WARP работает через MASQUE: адрес точки выдаёт Cloudflare, подбирать нечего."; return 0; fi
   [[ $(st '.warp.registered // false') == true && $(st '.warp.enabled // false') == true ]] || { [[ $force == now ]] && warn "WARP не включён."; return 0; }
   [[ $force == now || $(st '.warp.nightly // false') == true ]] || return 0
   thr=$(st '.warp.threshold_ms // 300'); cur=$(st '.warp.endpoint // empty')
   tops=$(jq -r '(.warp.top // [])[].ep' "$STATE" | tr '\n' ' ')
-  if [[ -z $tops ]] || ! warp_scan --list "$tops" || [[ $(head -n1 <<<"$WARP_SCAN_RESULT" | cut -f1) -gt $thr ]]; then
+  if [[ -z $tops ]] || ! warp_scan --list "$cur $tops" || [[ $(head -n1 <<<"$WARP_SCAN_RESULT" | cut -f1) -gt $thr ]]; then
     mode=full
     warp_scan || { warp_log "режим full: ни один endpoint не ответил, остаётся $cur"; return 1; }
   fi
-  if warp_choose_stable; then
+  warp_choose_stable || stable_rc=$?
+  if [[ $stable_rc == 2 ]]; then
+    warp_log "режим $mode: повторную проверку никто не прошёл, остаётся $cur"
+    return 1
+  fi
+  if [[ $stable_rc == 0 ]]; then
     best=$WARP_CHOSEN; bsc=$(awk -F'\t' -v e="$best" '$1 == e {print $5; exit}' <<<"$WARP_SOAK_RESULT")
     [[ $best != "$cur" ]] && act=change
   else
     best=$(head -n1 <<<"$WARP_SCAN_RESULT" | cut -f2); bsc=$(head -n1 <<<"$WARP_SCAN_RESULT" | cut -f1)
     cur_sc=$(awk -F'\t' -v c="$cur" '$2 == c {print $1; exit}' <<<"$WARP_SCAN_RESULT")
-    if [[ $best != "$cur" ]] && { [[ -z $cur_sc ]] || [[ $cur_sc -gt $(( bsc * 11 / 10 + 5 )) ]]; }; then act=change; fi
+    cur_ok=$(awk -F'\t' -v c="$cur" '$2 == c {print $5; exit}' <<<"$WARP_SCAN_RESULT")
+    best_ok=$(head -n1 <<<"$WARP_SCAN_RESULT" | cut -f5)
+    if [[ $best != "$cur" ]] && { [[ -z $cur_sc ]] || (( best_ok > cur_ok || cur_sc > bsc * 11 / 10 + 5 )); }; then act=change; fi
   fi
-  locked warp_rescan_commit "$act"
+  if [[ $act == change ]]; then
+    if ! locked warp_commit_endpoint >/dev/null; then
+      warp_log "режим $mode: $best не применён, прежний endpoint $cur"
+      return 1
+    fi
+  else
+    locked warp_save_top || return 1
+  fi
   warp_log "режим $mode: лучший $best ($bsc мс), ${act/change/endpoint заменён (был $cur)}"
   [[ $act == change ]] && bot_notify "🌍 WARP: endpoint заменён <code>$cur</code> → <code>$best</code> ($bsc мс)"
   [[ $force == now ]] && ok "✅ Готово: лучший $best ($bsc мс), $([[ $act == change ]] && echo заменён || echo "текущий оставлен")"
@@ -3328,7 +3473,7 @@ warp_rescan() { # [now]
 # Раунд = запрос к российскому сайту через туннель; посередине пауза «простой» без трафика (сессия остывает, как ночью).
 # Печатает «endpoint<TAB>ок<TAB>всего<TAB>провалов<TAB>средняя мс<TAB>макс мс<TAB>повторов рукопожатия».
 warp_soak_one() {
-  local ep=$1 rounds=$2 gap=$3 idle=$4 tmo=$5 port=10897 cfg log pid i n ok=0 fail=0 sum=0 max=0 r code t ms hosts h half
+  local ep=$1 rounds=$2 gap=$3 idle=$4 tmo=$5 port=10897 cfg log pid i n ready=0 ok=0 fail=0 sum=0 max=0 r code t ms hosts h half
   if [[ -n ${AX_WARP_FAKE_SOAK:-} ]]; then   # подмена результатов для тестов
     awk -F'\t' -v e="$ep" '$1 == e {print; f = 1} END {if (!f) printf "%s\t0\t8\t8\t0\t0\t0\n", e}' "$AX_WARP_FAKE_SOAK"; return 0
   fi
@@ -3338,14 +3483,23 @@ warp_soak_one() {
   warp_probe_cfg "$ep" "$port" "$ka" 1 >"$cfg"
   xray run -c "$cfg" >"$log" 2>&1 9>&- 7>&- &
   pid=$!
-  for i in $(seq 1 20); do ss -ltn 2>/dev/null | grep -q "127.0.0.1:$port " && break; sleep 0.2; done
+  for ((i = 0; i < 20; i++)); do
+    kill -0 "$pid" 2>/dev/null || break
+    if ss -H -ltnp "sport = :$port" | grep -Fq "pid=$pid,"; then ready=1; break; fi
+    sleep 0.2
+  done
+  if (( ! ready )); then
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$cfg" "$log"
+    printf '%s\t0\t%s\t%s\t0\t0\t0\n' "$ep" "$rounds" "$rounds"
+    return 0
+  fi
   half=$((rounds / 2))
   for ((n = 0; n < rounds; n++)); do
     [[ $n -eq $half && $idle -gt 0 ]] && sleep "$idle"
     h=${hosts[$((n % ${#hosts[@]}))]}
-    r=$("$CURL" -sS -o /dev/null -w '%{http_code} %{time_total}' --max-time "$tmo" --socks5-hostname "127.0.0.1:$port" "https://$h/" 2>/dev/null) || r="000 0"
+    r=$("$CURL" --noproxy "" -sS -o /dev/null -w '%{http_code} %{time_total}' --max-time "$tmo" --socks5-hostname "127.0.0.1:$port" "https://$h/" 2>/dev/null) || r="000 0"
     code=${r%% *}; t=${r##* }
-    if [[ $code == 000 ]]; then fail=$((fail + 1))
+    if [[ ! $code =~ ^[23][0-9][0-9]$ ]]; then fail=$((fail + 1))
     else ms=$(ms_of "$t"); ok=$((ok + 1)); sum=$((sum + ms)); [[ $ms -gt $max ]] && max=$ms; fi
     sleep "$gap"
   done
@@ -3379,18 +3533,20 @@ WARP_CHOSEN=""
 warp_choose_stable() {
   WARP_CHOSEN=""
   [[ $(st '.warp.stable != false') == true ]] || return 1
-  local n cur eps=() ep best e o t bf ba bh cur_row cf ca ch
+  local n cur eps=() best e o t bf ba bh cur_row cf ca ch
   n=$(st '.warp.soak_top // 3'); cur=$(st '.warp.endpoint // empty')
-  while read -r ep; do [[ -n $ep ]] && eps+=("$ep"); done < <(head -n "$n" <<<"$WARP_SCAN_RESULT" | cut -f2)
-  [[ -n $cur && " ${eps[*]} " != *" $cur "* ]] && eps+=("$cur")
-  [[ ${#eps[@]} -gt 0 ]] || return 1
-  echo -e " 🧪 ${DIM}Проверяю стабильность ${#eps[@]} лучших по скорости (по ${AX_SOAK_ROUNDS:-6} запросов, простой ${AX_SOAK_IDLE:-20} с)...${NC}"
-  warp_soak_run "${AX_SOAK_ROUNDS:-6}" "${AX_SOAK_GAP:-2}" "${AX_SOAK_IDLE:-20}" 8 "${eps[@]}"
-  best=$(head -n1 <<<"$WARP_SOAK_RESULT"); [[ -n $best ]] || return 1
+  # Пробуем лучшие по доступности. Текущий допустим только после той же фильтрации.
+  mapfile -t eps < <(awk -F'\t' -v n="$n" -v cur="$cur" '
+    NR == 1 { best = $6 > 0 ? $5/$6 : 1 }
+    ($6 > 0 ? $5/$6 : 1) == best && (NR <= n || $2 == cur) {print $2}' <<<"$WARP_SCAN_RESULT")
+  [[ ${#eps[@]} -gt 0 && -n ${eps[0]} ]] || return 2
+  echo -e " 🧪 ${DIM}Проверяю стабильность ${#eps[@]} endpoint (по ${AX_SOAK_ROUNDS:-6} запросов, простой ${AX_SOAK_IDLE:-20} с)...${NC}"
+  warp_soak_run "${AX_SOAK_ROUNDS:-6}" "${AX_SOAK_GAP:-2}" "${AX_SOAK_IDLE:-20}" 8 "${eps[@]}" || return 2
+  best=$(head -n1 <<<"$WARP_SOAK_RESULT"); [[ -n $best ]] || return 2
   IFS=$'\t' read -r e o t bf ba _ bh <<<"$best"
-  [[ $o -gt 0 ]] || return 1                                  # не ответил никто: остаётся выбор по скорости
+  [[ $o -gt 0 ]] || return 2
   WARP_CHOSEN=$e
-  cur_row=$(awk -F'\t' -v c="$cur" '$1 == c' <<<"$WARP_SOAK_RESULT" | head -n1)
+  cur_row=$(awk -F'\t' -v c="$cur" '$1 == c {print; exit}' <<<"$WARP_SOAK_RESULT")
   if [[ -n $cur_row && $e != "$cur" ]]; then
     IFS=$'\t' read -r _ _ _ cf ca _ ch <<<"$cur_row"
     [[ $cf -eq $bf && $ch -le $bh && $ca -le $(( ba * 11 / 10 + 5 )) ]] && WARP_CHOSEN=$cur
@@ -3452,12 +3608,31 @@ warp_renew() {
 
 warp_enable_checked() { # [--force]; печатает причину и возвращает 1, если WARP не отвечает
   if [[ ${1:-} == --force ]]; then return 0; fi
-  if warp_masque_on; then return 0; fi                # у MASQUE нет перебора адресов; проверка идёт при переключении
+  if warp_masque_on; then
+    warp_masque_probe "$(st '.warp.transport')" >/dev/null || { warn "MASQUE не подтвердил WARP; включение отменено."; return 1; }
+    return 0
+  fi
   if ! warp_pick_endpoint; then
     warn "WARP не отвечает ни на одном endpoint. Включение отменено, чтобы не оборвать доступ к сайтам."
     echo -e "   ${DIM}Запустите ${NC}${CYAN}autoxray warp debug${NC}${DIM} и пришлите вывод, либо ${NC}${CYAN}--force${NC}${DIM} чтобы включить без проверки.${NC}"
     return 1
   fi
+}
+
+warp_enable_commit() {
+  local ru=$1 flag=$2 transport=$3 previous
+  if [[ $(st '.warp.transport // "wireguard"') != "$transport" ]]; then
+    warn "Транспорт изменился во время проверки WARP. Повторите команду."
+    return 1
+  fi
+  previous=$(jq -c '.warp' "$STATE") || return 1
+  if [[ $flag != --force ]] && ! warp_masque_on; then warp_apply_best || return 1; fi
+  st_edit --argjson ru "$ru" '.warp.enabled = true | if $ru then .warp.ru = true else . end' || return 1
+  if (render_all) && { [[ $flag == --force || $DRY == 1 || -n ${AX_WARP_FAKE_RESULTS:-} ]] || warp_trace_ok; }; then return 0; fi
+  st_edit --argjson previous "$previous" '.warp = $previous' && (render_all) ||
+    { warn "Восстановление предыдущих параметров WARP завершилось ошибкой."; return 1; }
+  warn "WARP не прошёл проверку, прежние настройки восстановлены."
+  return 1
 }
 
 # Один отчёт для разбора проблем с WARP, секреты скрыты.
@@ -3471,7 +3646,7 @@ warp_debug() {
   kv "🌐" "IPv4 наружу" "$("$CURL" -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || echo "нет ответа")"
   kv "🌐" "IPv6 наружу" "$("$CURL" -6 -fsS --max-time 5 https://api6.ipify.org 2>/dev/null || echo "нет")"
   echo -e "\n ${BOLD}Состояние в state.json${NC} ${DIM}(ключи скрыты)${NC}"
-  jq '.warp | del(.secretKey, .deviceToken) | .secretKey = "<скрыто>"' "$STATE" | sed 's/^/   /'
+  jq '.warp | del(.secretKey, .deviceToken, .masque.privateKey, .masque.deviceToken) | .secretKey = "<скрыто>"' "$STATE" | sed 's/^/   /'
   if [[ -f $XRAY_CFG ]]; then
     echo -e "\n ${BOLD}Outbound warp в рабочем конфиге${NC}"
     jq '(.outbounds[]? | select(.tag == "warp") | .settings | del(.secretKey)) // "нет outbound warp"' "$XRAY_CFG" | sed 's/^/   /'
@@ -3500,6 +3675,72 @@ warp_debug() {
   fi
 }
 
+warp_masque_probe() {
+  local transport=$1
+  jq -c --arg transport "$transport" "$MASQUE_OUTBOUND_JQ"'
+    .warp | select(.masque != null) | .transport = $transport | masque_out(.)' "$STATE" |
+    diagnostic_xray_probe "https://one.one.one.one/cdn-cgi/trace" warp
+}
+
+warp_compare_masque() {
+  local arg=${1:-} h3 h2 rc=1
+  [[ $# -le 1 && ( -z $arg || $arg == --json ) ]] || die "warp compare [--json]"
+  command -v xray >/dev/null || die "Нужен Xray."
+  if [[ $(st '.warp.masque == null') == true ]]; then locked warp_register_masque >&2 || return 1; fi
+  h3=$(warp_masque_probe masque) && rc=0
+  h2=$(warp_masque_probe masque-h2) && rc=0
+  if [[ $arg == --json ]]; then jq -nc --argjson h3 "$h3" --argjson h2 "$h2" '{version:1,h3:$h3,h2:$h2}'
+  else jq -nr --argjson h3 "$h3" --argjson h2 "$h2" '"MASQUE H3 (UDP): \($h3.stage) \($h3.ms // "-") мс\nMASQUE H2 (TCP): \($h2.stage) \($h2.ms // "-") мс"'; fi
+  return "$rc"
+}
+
+warp_test_awg() (
+  local scout=${AX_WARPSCOUT:-warpscout} account="" json=0 output proto data good=0 saw_result=0 rc result
+  while (($#)); do case $1 in
+    --account) [[ -r ${2:-} ]] || die "Укажите читаемый файл аккаунта WarpScout."; account=$2; shift ;;
+    --json) json=1 ;;
+    *) die "warp test-awg --account <файл WarpScout> [--json]" ;;
+  esac; shift; done
+  [[ -n $account ]] || die "Нужен отдельный аккаунт WarpScout: warp test-awg --account <файл> [--json]."
+  command -v "$scout" >/dev/null || die "Установите WarpScout 0.19 или новее."
+  local scout_version
+  scout_version=$("$scout" version) || return 2
+  if ver_gt 0.19.0 "$scout_version"; then die "Нужен WarpScout 0.19 или новее. Текущая версия: $scout_version"; fi
+  output=$(mktemp -d) || return 2
+  trap 'rm -rf "$output"' EXIT
+  # Одинаковые публичные endpoint и порты для сравнительной пробы WG и AWG 3.1.
+  for proto in wg awg31; do
+    rc=0
+    timeout 110 "$scout" scan -p "$proto" -P -port 2408 -target "162.159.192.1,162.159.195.1,188.114.96.1,188.114.97.1,188.114.98.1,188.114.99.1" \
+      -t 3 -jt 3 -no-report -json -account "$account" >"$output/$proto.json" || rc=$?
+    if jq -e '.version == 1 and (.working | type == "array")' "$output/$proto.json" >/dev/null 2>&1; then
+      data=$(jq -c '{total,working_count,torn:(.torn|length),best}' "$output/$proto.json")
+      saw_result=1
+      jq -e '.working_count > 0' <<<"$data" >/dev/null && good=1
+    else data=null; fi
+    jq -nc --arg proto "$proto" --argjson exit_code "$rc" --argjson result "$data" \
+      '{proto:$proto,exit_code:$exit_code,result:$result}' >>"$output/results"
+  done
+  result=$(jq -sc --arg version "$scout_version" '{version:1,warpscout_version:$version,tests:.}' "$output/results")
+  if ((json)); then printf '%s\n' "$result"
+  else jq -r '.tests[] | "\(.proto) · \(if .result == null then "нет отчёта, код " + (.exit_code|tostring) else "рабочих \(.result.working_count) из \(.result.total), прервано \(.result.torn)" end)"' <<<"$result"; fi
+  ((saw_result)) || return 2
+  ((good))
+)
+
+warp_activate_masque() {
+  local transport=$1 flag=$2 previous
+  previous=$(st '.warp.transport // "wireguard"')
+  st_edit --arg transport "$transport" '.warp.transport = $transport' || return 1
+  if (apply_xray) && { [[ $flag == --force ]] || ([[ $transport == masque-h2 && $(st '.warp.enabled // false') != true ]] || warp_trace_ok); }; then
+    ok "✅ Транспорт WARP: $transport."
+    return 0
+  fi
+  st_edit --arg previous "$previous" '.warp.transport = $previous' && (apply_xray) || { warn "Не удалось восстановить транспорт $previous."; return 1; }
+  warn "Туннель $transport не ответил или Xray отклонил конфиг, возвращён $previous."
+  return 1
+}
+
 cmd_warp() {
   need_state
   [[ $(mode) == direct ]] || die "WARP не используется в режиме моста: российский трафик моста и так идёт напрямую."
@@ -3507,32 +3748,31 @@ cmd_warp() {
   case $sub in
     register) need_root; locked warp_register ;;
     on)  need_root
-         [[ $(st '.warp.registered // false') == true ]] || locked warp_register
-         warp_enable_checked "${1:-}" || exit 1
-         st_edit '.warp.enabled = true'; locked apply_or_die && ok "✅ WARP включён." ;;
-    debug) warp_debug "$@" ;;
+         local transport
+         transport=$(st '.warp.transport // "wireguard"')
+         if ! warp_masque_on && [[ -z $(st '.warp.secretKey // empty') ]]; then locked warp_register; fi
+         warp_enable_checked "${1:-}" || return 1
+         locked warp_enable_commit false "${1:-}" "$transport" && ok "✅ WARP включён." ;;
+    debug) if warp_masque_on; then warp_compare_masque; else warp_debug "$@"; fi ;;
     candidates) warp_scan_candidates "${1:-quick}" ;;
     warm) warp_warm ;;
     soak) need_root; warp_need_wg; warp_soak "$@" ;;
     transport) need_root
       case ${1:-status} in
-        masque)
-          local prev; prev=$(st '.warp.transport // "wireguard"')
+        masque|masque-h2)
+          local prev transport=$1
+          [[ -z ${2:-} || ${2:-} == --force ]] || die "warp transport $transport [--force]"
+          prev=$(st '.warp.transport // "wireguard"')
           [[ $(st '.warp.masque // null') != null ]] || locked warp_register_masque
-          st_edit '.warp.transport = "masque"'; locked apply_or_die
-          if [[ ${2:-} == --force ]]; then ok "✅ WARP через MASQUE включён без проверки (--force)."
-          else
-            echo -e " ${DIM}Проверяю туннель MASQUE...${NC}"
-            if warp_trace_ok; then ok "✅ WARP через MASQUE работает."
-            else
-              st_edit --arg t "$prev" '.warp.transport = $t'; locked apply_or_die
-              die "Туннель MASQUE не ответил, возвращён $prev. Возможно, сервер не может открыть HTTP/3 (UDP 443) до Cloudflare. Повторить: autoxray warp transport masque; оставить без проверки: --force."
-            fi
-          fi ;;
+          if [[ $transport == masque-h2 && ${2:-} != --force ]]; then
+            echo "Проверяю MASQUE HTTP/2 в отдельном Xray..."
+            warp_masque_probe "$transport" >/dev/null || die "Проверка H2 не прошла, сохранён $prev. Подробности: autoxray warp compare."
+          fi
+          locked warp_activate_masque "$transport" "${2:-}" || return 1 ;;
         wireguard)
           [[ $(st '.warp.secretKey // empty') != "" ]] || locked warp_register
           st_edit '.warp.transport = "wireguard"'; locked apply_or_die; ok "✅ WARP через WireGuard." ;;
-        status|*) kv "🚇" "Транспорт" "$(st '.warp.transport // "wireguard"') ${DIM}(autoxray warp transport masque|wireguard; MASQUE экспериментальный)${NC}" ;;
+        status|*) kv "🚇" "Транспорт" "$(st '.warp.transport // "wireguard"') ${DIM}(autoxray warp transport masque|masque-h2|wireguard; MASQUE экспериментальный)${NC}" ;;
       esac ;;
     stable) need_root
          case ${1:-} in
@@ -3545,6 +3785,8 @@ cmd_warp() {
          warn "Будет зарегистрировано новое устройство Cloudflare (новый ключ). Домены, режимы и endpoint сохранятся."
          locked warp_renew; locked apply_or_die; ok "✅ Новое устройство WARP подключено. Проверьте: autoxray warp coldtest" ;;
     coldtest) need_root; warp_need_wg; warp_coldtest "$@" ;;
+    compare) need_root; warp_compare_masque "$@" ;;
+    test-awg) warp_test_awg "$@" ;;
     keepalive) need_root; warp_need_wg; [[ ${1:-} =~ ^[0-9]+$ ]] || die "warp keepalive <секунды, 0 выключает> (по умолчанию 25)"
          st_edit --argjson k "$1" '.warp.keepalive = $k'; locked apply_or_die; ok "✅ Keepalive WireGuard: $1 с" ;;
     warmhosts) need_root
@@ -3566,24 +3808,38 @@ cmd_warp() {
          st_edit --argjson h "$(printf '%s\n' "$@" | jq -Rn '[inputs]')" '.warp.probe_hosts = $h'; ok "✅ Сайты для замера: $*" ;;
     rescan) need_root; local rarg=""; [[ ${1:-} == now ]] && rarg=now; warp_rescan "$rarg" ;;
     scan) need_root; warp_need_wg
-         local apply=0 nosoak=0 sargs=()
-         while (($#)); do case $1 in --apply) apply=1 ;; --no-soak) nosoak=1 ;; *) sargs+=("$1") ;; esac; shift; done
-         [[ $(st '.warp.registered // false') == true ]] || locked warp_register
-         if warp_scan "${sargs[@]}"; then
+         local apply=0 nosoak=0 json=0 rc=0 stable_rc=0 arg sargs=()
+         for arg in "$@"; do case $arg in --apply) apply=1 ;; --no-soak) nosoak=1 ;; --json) json=1 ;; *) sargs+=("$arg") ;; esac; done
+         if [[ -z $(st '.warp.secretKey // empty') ]]; then
+           if ((json)); then locked warp_register >&2; else locked warp_register; fi
+         fi
+         warp_scan "${sargs[@]}" || rc=$?
+         if ((rc == 0 && apply)); then
+           if (( ! nosoak )); then
+             if ((json)); then warp_choose_stable >&2 || stable_rc=$?
+             else warp_choose_stable || stable_rc=$?; fi
+           fi
+           if ((stable_rc == 2)); then warn "Повторную проверку не прошёл ни один endpoint, настройки сохранены."; rc=1
+           elif locked warp_commit_endpoint >&2; then WARP_CHOSEN=${WARP_CHOSEN:-$(head -n1 <<<"$WARP_SCAN_RESULT" | cut -f2)}
+           else rc=1; WARP_CHOSEN=""; fi
+         fi
+         if ((json)); then warp_scan_json || return 2
+         elif [[ -n $WARP_SCAN_REPORT ]]; then
            warp_scan_table
-           if [[ $apply == 1 ]]; then
-             [[ $nosoak == 1 ]] || warp_choose_stable || true
-             warp_apply_best; locked apply_or_die; ok "✅ Endpoint сохранён."
-           else echo -e "\n ${DIM}Применить лучший: ${NC}${CYAN}autoxray warp scan --apply${NC}${DIM}. Ограничить узлы: --colo FRA,AMS или --exclude-colo DME${NC}"; fi
-         else die "Ни один endpoint не ответил: WARP недоступен с этого сервера (autoxray warp debug)."; fi ;;
+           if ((rc == 0 && ! apply)); then echo "Применить лучший: autoxray warp scan --apply"; fi
+         fi
+         if ((rc == 1)) && [[ -z $WARP_SCAN_RESULT ]]; then warn "Нет endpoint, прошедших фильтры и проверку целевых сайтов."; fi
+         return "$rc" ;;
     endpoint) need_root; warp_need_wg; [[ -n ${1:-} ]] || die "warp endpoint <ip:порт>"
          st_edit --arg ep "$1" '.warp.endpoint = $ep'; locked apply_or_die; ok "✅ endpoint → $1" ;;
     off) need_root; st_edit '.warp.enabled = false'; locked apply_or_die && ok "✅ WARP выключен." ;;
     ru)  need_root
          case ${1:-} in
-           on)  [[ $(st '.warp.registered // false') == true ]] || locked warp_register
-                warp_enable_checked "${2:-}" || exit 1
-                st_edit '.warp.enabled = true | .warp.ru = true'; locked apply_or_die
+           on)  local transport
+                transport=$(st '.warp.transport // "wireguard"')
+                if ! warp_masque_on && [[ -z $(st '.warp.secretKey // empty') ]]; then locked warp_register; fi
+                warp_enable_checked "${2:-}" || return 1
+                locked warp_enable_commit true "${2:-}" "$transport" || return 1
                 ok "✅ Сервер будет отправлять российские сайты через WARP."
                 echo -e " ${BOLD}Кого это касается${NC}"
                 echo -e "   ${CYAN}•${NC} клиентов, у которых российские сайты доходят до сервера: ссылки vless:// без маршрутизации и пользователи с режимом «сервер»"
@@ -3608,7 +3864,7 @@ cmd_warp() {
          kv "🇷🇺" "RU на сервере" "$(tick "$(st '.warp.ru // false')") российские сайты, дошедшие до сервера, идут через WARP"
          local wf; wf=$(cat "$WARP_WARM_FILE" 2>/dev/null)
          if [[ -n $wf ]]; then read -r _t _s _m _k <<<"$wf"; kv "🔥" "Прогрев" "$([[ $_s == ok ]] && echo "${GRN}✔${NC} $_m мс" || echo "${RED}✘ неудач подряд: $_k${NC}") ${DIM}$(( ($(now) - _t) / 60 )) мин назад, keepalive $(st '.warp.keepalive // 25') с${NC}"; fi
-         kv "🧪" "Выбор endpoint" "скорость, затем стабильность среди лучших: $(tick "$(st '.warp.stable != false')") ${DIM}(топ $(st '.warp.soak_top // 3'))${NC}"
+         kv "🧪" "Выбор endpoint" "доступность сайтов, затем стабильность: $(tick "$(st '.warp.stable != false')") ${DIM}(топ $(st '.warp.soak_top // 3'))${NC}"
          kv "🌙" "Ночная проверка" "$(tick "$(st '.warp.nightly // false')") порог $(st '.warp.threshold_ms // 300') мс, глубина $(st '.warp.depth // "quick"') ${DIM}$(tail -n1 "$AX_ETC/warp-rescan.log" 2>/dev/null)${NC}"
          kv "📍" "Endpoint" "$(st '.warp.endpoint // "не задан"') ${DIM}$([[ -n $(st '.warp.colo // empty') ]] && echo "(узел $(st .warp.colo), $(st .warp.rtt) мс)")${NC}"
          local n; n=$(jq '(.warp.domains // []) | length' "$STATE")
@@ -3636,7 +3892,7 @@ cmd_warp() {
            || die "Нет ответа. Проверьте: autoxray warp status; systemctl status xray"
          echo "$trace" | sed 's/^/   /'
          grep -qE '^warp=(on|plus)' <<<"$trace" && ok "✅ WARP работает" || warn "warp не включён в ответе — трафик идёт мимо WARP" ;;
-    *) die "warp: register | on | off | ru on|off | add | del | list | check | scan | coldtest | soak | stable | renew | warm | warmhosts | keepalive | keepwarm | debug | endpoint | transport masque|wireguard" ;;
+    *) die "warp: register | on | off | ru on|off | add | del | list | check | scan | coldtest | soak | stable | renew | warm | warmhosts | keepalive | keepwarm | debug | endpoint | compare | test-awg | transport masque|masque-h2|wireguard" ;;
   esac
 }
 
@@ -5693,7 +5949,7 @@ menu_warp() {
   while true; do
     clear; cmd_warp status; echo
     choose "WARP" "🟢 Включить WARP" "🔴 Выключить WARP" "🇷🇺 Российские сайты ЧЕРЕЗ WARP" "🏠 Российские сайты напрямую" \
-      "➕ Добавить домен в WARP" "➖ Убрать домен из WARP" "🔎 Проверить работу" "⚡ Найти самый быстрый endpoint" "🌙 Ночная проверка и глубина сканирования" "🧪 Отладка (отчёт для разбора проблем)" "🚇 Транспорт: MASQUE или WireGuard" "🔙 Назад" || return 0
+      "➕ Добавить домен в WARP" "➖ Убрать домен из WARP" "🔎 Проверить работу" "⚡ Выбрать endpoint" "🌙 Ночная проверка и глубина сканирования" "🧪 Отладка (отчёт для разбора проблем)" "🚇 Транспорт WARP" "🔙 Назад" || return 0
     case $CHOICE in
       0) (cmd_warp on); pause ;;
       1) (cmd_warp off); pause ;;
@@ -5706,10 +5962,14 @@ menu_warp() {
       7) (cmd_warp scan --apply); pause ;;
       8) menu_warp_scan ;;
       9) (cmd_warp debug); pause ;;
-      10) echo -e " ${DIM}MASQUE (экспериментально): WARP через HTTP/3 на порту 443 вместо WireGuard на 2408. Если туннель не заработает, вернётся WireGuard.${NC}"
-          if choose "Транспорт WARP" "🚇 MASQUE" "🛡 WireGuard" "🔙 Отмена" && [[ $CHOICE -lt 2 ]]; then
-            if [[ $CHOICE == 0 ]]; then (cmd_warp transport masque); else (cmd_warp transport wireguard); fi
-          fi; pause ;;
+      10) if choose "Транспорт WARP" "WireGuard · UDP" "MASQUE HTTP/3 · UDP 443" "MASQUE HTTP/2 · TCP 443 (эксперимент)" "Сравнить MASQUE H2 и H3" "Назад"; then
+            case $CHOICE in
+              0) (cmd_warp transport wireguard); pause ;;
+              1) (cmd_warp transport masque); pause ;;
+              2) (cmd_warp transport masque-h2); pause ;;
+              3) (cmd_warp compare); pause ;;
+            esac
+          fi ;;
       11) return 0 ;;
     esac
   done
