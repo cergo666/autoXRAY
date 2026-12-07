@@ -3967,24 +3967,212 @@ BACKUP_PASS_FILE="$AX_ETC/backup.pass"
 # Шифрование паролем из файла: AES-256, ключ из пароля через PBKDF2
 backup_encrypt() { openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass "file:$BACKUP_PASS_FILE" -in "$1" -out "$2"; }
 
-cmd_restore() {
-  need_root
-  local f=${1:-} dec=""; [[ -f $f ]] || die "restore <файл.tar.gz | файл.tar.gz.enc>"
-  if [[ $f == *.enc ]]; then   # зашифрованная копия из Telegram-бота: нужен пароль, заданный командой bot backup pass
-    local pw=${AX_BACKUP_PASS:-}
-    [[ -n $pw ]] || { read -rsp "Пароль бэкапов: " pw; echo; }
-    dec=$(mktemp --suffix=.tar.gz); chmod 600 "$dec"
-    AXPW=$pw openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:AXPW -in "$f" -out "$dec" 2>/dev/null || { rm -f "$dec"; die "Не удалось расшифровать: неверный пароль или повреждённый файл."; }
-    f=$dec
-  fi
-  tar -tzf "$f" >/dev/null 2>&1 || { [[ -n $dec ]] && rm -f "$dec"; die "Файл не является tar.gz"; }
-  warn "Будут перезаписаны конфиги из архива ($f)."
-  read -rp "Продолжить? (y/N): " a; [[ $a =~ ^[Yy]$ ]] || exit 1
-  tar -C / -xzf "$f" || die "Ошибка распаковки"
-  [[ -n $dec ]] && rm -f "$dec"
-  svc daemon-reload; svc restart nginx xray; svc restart telemt tproxy-server 2>/dev/null
-  ok "✅ Восстановлено."
+restore_stage() {
+  local archive=$1 stage=$2 current_web=$3
+  python3 - "$archive" "$stage" "$current_web" <<'PYTHON'
+import json
+import os
+import posixpath
+import re
+import sys
+import tarfile
+from pathlib import PurePosixPath
+
+archive, stage, current_web = sys.argv[1:]
+trees = ("etc/autoxray", "etc/telemt", "etc/tproxy-server", "var/lib/xray/cert", "root/.acme.sh")
+files = (
+    "usr/local/etc/xray/config.json", "usr/local/etc/xray/config.json.bak",
+    "etc/nginx/conf.d/default.conf", "etc/nginx/conf.d/default.conf.bak",
+    "etc/nginx/autoxray-userinfo.map", "etc/nginx/autoxray-announce.map", "etc/nginx/autoxray-devices.map",
+)
+ignored = {"etc/autoxray/.lock", "etc/autoxray/.scan.lock", "etc/autoxray/.soak.lock", "etc/autoxray/backup.pass"}
+
+def safe_name(name):
+    name = name.rstrip("/")
+    parts = PurePosixPath(name).parts
+    if not name or name.startswith("/") or ".." in parts or posixpath.normpath(name) != name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise ValueError("Недопустимый путь в архиве.")
+    return name
+
+try:
+    with tarfile.open(archive, "r:gz") as source:
+        entries = {}
+        for member in source:
+            name = safe_name(member.name)
+            if name in entries:
+                raise ValueError("Повторяющийся путь в архиве.")
+            entries[name] = member
+
+        state_entry = entries.get("etc/autoxray/state.json")
+        if state_entry is None or not state_entry.isfile() or state_entry.size > 16 * 1024 * 1024:
+            raise ValueError("Нет читаемого state.json autoXRAY.")
+        state = json.load(source.extractfile(state_entry))
+        if not isinstance(state, dict):
+            raise ValueError("state.json должен содержать объект.")
+        web = state.get("web")
+        domain = state.get("domain")
+        if not isinstance(domain, str) or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", domain):
+            raise ValueError("Некорректный домен в state.json.")
+        users = state.get("users")
+        if state.get("mode", "direct") not in {"direct", "bridge"} or not isinstance(users, list):
+            raise ValueError("Некорректный режим или список пользователей в state.json.")
+        if any(not isinstance(user, dict)
+               or not re.fullmatch(r"[A-Za-z0-9_-]{1,24}", str(user.get("name", "")))
+               or not re.fullmatch(r"[A-Za-z0-9]{20,32}", str(user.get("token", ""))) for user in users):
+            raise ValueError("Некорректные данные пользователя в state.json.")
+        if not isinstance(web, str) or not web.startswith("/") or not (web == current_web or web.startswith("/var/www/")):
+            raise ValueError("Каталог сайта должен быть в /var/www или совпадать с уже настроенным.")
+        web = safe_name(web[1:])
+        if not re.fullmatch(r"[A-Za-z0-9_./-]+", web) or web == "var/www":
+            # Стандартный установщик использует отдельный каталог /var/www/<домен>.
+            raise ValueError("Нужен безопасный каталог сайта.")
+        roots = trees + (web,)
+        if os.path.commonpath([stage, "/" + web]) == "/" + web:
+            raise ValueError("Каталог сайта включает временные файлы восстановления.")
+        if any(web == root or web.startswith(root + "/") or root.startswith(web + "/") for root in trees + files):
+            raise ValueError("Каталог сайта пересекается с системными путями autoXRAY.")
+        members = []
+        for name, member in entries.items():
+            if name in ignored:
+                continue
+            root = next((r for r in roots if name == r or name.startswith(r + "/")), None)
+            if root is None and name not in files:
+                raise ValueError("В архиве есть путь вне каталога настроек autoXRAY.")
+            if member.issym():
+                target = member.linkname
+                normalized = posixpath.normpath(posixpath.join(posixpath.dirname(name), target))
+                if root is None or target.startswith("/") or ".." in PurePosixPath(target).parts or not (normalized == root or normalized.startswith(root + "/")):
+                    raise ValueError("Ссылка в архиве выходит за пределы своего каталога.")
+            elif not (member.isfile() or member.isdir()):
+                raise ValueError("Архив содержит неподдерживаемый тип файла.")
+            if (name in files and not member.isfile()) or (name in roots and not member.isdir()):
+                raise ValueError("Некорректный тип корневого файла или каталога.")
+            for parent in PurePosixPath(name).parents:
+                entry = entries.get(str(parent))
+                if (entry and not entry.isdir()) or os.path.islink("/" + str(parent)):
+                    raise ValueError("Файл находится внутри ссылки или недоступного каталога.")
+            if os.path.islink("/" + name) and not member.issym():
+                raise ValueError("По одному из путей назначения уже есть символическая ссылка.")
+            member.mode &= 0o777
+            # Временный каталог закрыт; при переносе GNU tar сохранит владельцев.
+            source.extract(member, stage, set_attrs=True, numeric_owner=True, filter="fully_trusted")
+            members.append(name)
+        state_path = os.path.join(stage, "etc/autoxray/state.json")
+        os.chmod(state_path, 0o600)
+        print(domain)
+        print("/" + web)
+        print(len(members))
+except (OSError, ValueError, tarfile.TarError, TypeError) as error:
+    print(f"Проверка архива: {error}", file=sys.stderr)
+    sys.exit(1)
+PYTHON
 }
+
+restore_services() {
+  svc daemon-reload && svc restart xray nginx || return 1
+  if [[ $DRY != 1 ]]; then
+    local service
+    for service in telemt tproxy-server; do
+      if systemctl cat "$service" >/dev/null 2>&1; then svc restart "$service" || return 1; fi
+    done
+  fi
+  restart_bot_if_active
+}
+
+restore_apply() (
+  local tmp=$1 web=$2 path existed=() targets=() interrupted=0
+  trap 'interrupted=1' INT TERM
+  # Снимок затронутых путей, включая карты и подписки, пересобираемые из state.json.
+  local paths=(etc/autoxray usr/local/etc/xray/config.json usr/local/etc/xray/config.json.bak etc/telemt etc/tproxy-server
+               var/lib/xray/cert etc/nginx/conf.d/default.conf etc/nginx/conf.d/default.conf.bak
+               "${NGX_MAP#/}" "${NGX_ANN#/}" "${NGX_DEV#/}" root/.acme.sh "${web#/}")
+  for path in "${paths[@]}"; do
+    [[ -e $tmp/stage/$path || $path == etc/autoxray || $path == "${web#/}" ||
+       $path == "${NGX_MAP#/}" || $path == "${NGX_ANN#/}" || $path == "${NGX_DEV#/}" ||
+       $path == usr/local/etc/xray/config.json* || $path == etc/nginx/conf.d/default.conf* ]] || continue
+    targets+=("$path")
+    if [[ -e /$path || -L /$path ]]; then existed+=("$path"); fi
+  done
+  # GNU tar читает явный список. Пустой снимок тоже пригоден для отмены установки.
+  : >"$tmp/existing"
+  if ((${#existed[@]})); then printf '%s\0' "${existed[@]}" >"$tmp/existing" || return 1; fi
+  tar -C / -cpzf "$tmp/before.tar.gz" --null -T "$tmp/existing" || return 1
+  tar -C "$tmp/stage" -cpf "$tmp/restore.tar" . || return 1
+  (( ! interrupted )) || return 1
+  : >"$tmp/in-progress" || return 1
+  printf 'Снимок перед восстановлением: %s\n' "$tmp/before.tar.gz"
+  # Устанавливаем в несколько путей под общей блокировкой, при отказе откатываем их из снимка.
+  if tar -C / -xpf "$tmp/restore.tar" --no-overwrite-dir &&
+     (render_all && restore_services && post_update_check) && (( ! interrupted )); then
+    rm -f "$tmp/in-progress"
+    return 0
+  fi
+  warn "Проверка после восстановления не прошла, возвращаю предыдущие файлы."
+  for path in "${targets[@]}"; do
+    if [[ $path == etc/autoxray ]]; then
+      # Inode общей блокировки должен пережить откат до выхода из locked.
+      find /etc/autoxray -mindepth 1 -maxdepth 1 ! -name '.lock' ! -name '.scan.lock' ! -name '.soak.lock' -exec rm -rf -- {} + || return 2
+    else
+      rm -rf -- "/${path:?}" || return 2
+    fi
+  done
+  tar -C / -xpzf "$tmp/before.tar.gz" --no-overwrite-dir \
+    --exclude=etc/autoxray/.lock --exclude=etc/autoxray/.scan.lock --exclude=etc/autoxray/.soak.lock || return 2
+  if [[ -f $STATE ]]; then restore_services || return 2; else svc stop xray nginx || return 2; fi
+  rm -f "$tmp/in-progress"
+  return 1
+)
+
+cmd_restore() (
+  need_root
+  local f="" check=0 yes=0 arg tmp current_web="" plan domain web count answer rc=0
+  for arg in "$@"; do case $arg in
+    --check) check=1 ;; --yes) yes=1 ;; -*) die "restore [--check|--yes] <файл.tar.gz | файл.tar.gz.enc>" ;;
+    *) [[ -z $f ]] || die "Для восстановления нужен один архив."; f=$arg ;;
+  esac; done
+  [[ -f $f ]] || die "restore [--check|--yes] <файл.tar.gz | файл.tar.gz.enc>"
+  command -v python3 >/dev/null || die "Для проверки архива нужен python3."
+  umask 077
+  tmp=$(mktemp -d /var/tmp/autoxray-restore.XXXXXXXX) || die "Не удалось создать каталог восстановления в /var/tmp."
+  trap 'if [[ ! -e $tmp/in-progress ]]; then rm -rf "$tmp"; fi' EXIT
+  mkdir "$tmp/stage" || return 1
+  if [[ $f == *.enc ]]; then
+    local pw=${AX_BACKUP_PASS:-}
+    if [[ -z $pw ]]; then read -rsp "Пароль бэкапов: " pw || return 1; echo; fi
+    AXPW=$pw openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:AXPW -in "$f" -out "$tmp/plain.tar.gz" 2>/dev/null || die "Не удалось расшифровать архив."
+    f="$tmp/plain.tar.gz"
+  fi
+  if [[ -f $STATE ]]; then current_web=$(st '.web // empty'); fi
+  plan=$(restore_stage "$f" "$tmp/stage" "$current_web") || return 1
+  { read -r domain; read -r web; read -r count; } <<<"$plan"
+  printf 'Домен: %s\nСайт: %s\nПутей в архиве: %s\n' "$domain" "$web" "$count"
+  if [[ -s $tmp/stage/var/lib/xray/cert/fullchain.pem ]]; then
+    local cert="$tmp/stage/var/lib/xray/cert/fullchain.pem"
+    openssl x509 -in "$cert" -noout -enddate || die "Не удалось прочитать сертификат архива."
+    if ! openssl x509 -in "$cert" -noout -checkhost "$domain" 2>/dev/null | grep -q 'does match certificate'; then
+      warn "Сертификат архива не покрывает $domain."
+    fi
+  else warn "В архиве нет сертификата TLS."; fi
+  if ((check)); then
+    command -v xray >/dev/null && command -v nginx >/dev/null || warn "Для применения понадобятся Xray и nginx."
+    ok "✅ Архив проверен."
+    return 0
+  fi
+
+  # Настройки рабочих путей расходятся с форматом штатного архива.
+  [[ $AX_ETC == /etc/autoxray && $XRAY_CFG == /usr/local/etc/xray/config.json && $NGX_CONF == /etc/nginx/conf.d/default.conf ]] ||
+    die "Применение архива требует стандартные пути autoXRAY."
+  command -v xray >/dev/null && command -v nginx >/dev/null || die "Перед восстановлением установите Xray и nginx."
+  if (( ! yes )); then
+    read -rp "Применить этот архив? (y/N): " answer || return 1
+    [[ $answer =~ ^[Yy]$ ]] || return 1
+  fi
+  [[ -d $AX_ETC ]] || mkdir -m 700 "$AX_ETC" || return 1
+  locked restore_apply "$tmp" "$web" || rc=$?
+  if ((rc == 2)); then die "Автоматический откат прерван. Снимок оставлен в $tmp/before.tar.gz."; fi
+  if ((rc)); then die "Восстановление завершилось ошибкой."; fi
+  ok "✅ Восстановлено и проверено. Подписка: https://$domain/"
+)
 
 xray_version() { xray version 2>/dev/null | awk 'NR == 1 {print "v" $2}'; }
 
@@ -4282,7 +4470,7 @@ post_update_check() {
     d=$(st .domain); tok=$(jq -r '.users[0].token // empty' "$STATE")
     if [[ -n $tok ]]; then
       for i in 1 2 3 4 5 6 7 8 9 10; do
-        "$CURL" -fsS --max-time 6 --resolve "$d:443:127.0.0.1" "https://$d/$tok.json" >/dev/null 2>&1 && return 0
+        "$CURL" --noproxy "$d" -fsS --max-time 6 --resolve "$d:443:127.0.0.1" "https://$d/$tok.json" >/dev/null 2>&1 && return 0
         sleep 1
       done
       warn "подписка не отдаётся по https://$d/"; return 1
@@ -6086,20 +6274,22 @@ usage() {
   echo -e "  ${C}autoxray user export${N} <имя|all> [файл] [--with-traffic] [--with-devices]  ${D}экспорт пользователей в JSON${N}"
   echo -e "  ${C}autoxray user import${N} <файл> [--force]                ${D}импорт пользователей из JSON${N}"
   echo -e "  ${C}autoxray torrent${N} alert on|off   ${D}уведомление в бот о попытках торрента через сервер${N}"
+  echo -e "  ${C}autoxray sub check${N} [имя] [--syntax-only]  ${D}выдача, клиентские ядра и подключение${N}"
   echo -e "  ${C}autoxray sub statusnode${N} on|off   ${D}строка «осталось ... до ...» в подписках${N}"
   echo -e "  ${C}autoxray sub announce${N} \"текст\"|off  ${C}sub warn${N} on|off  ${C}sub support${N} @имя|URL|off   ${D}объявление, предупреждения и кнопка поддержки в Happ${N}"
   echo -e "  ${C}autoxray user del${N} <имя>        ${C}user rotate${N} <имя>  ${D}новые ключи и ссылка${N}"
   echo -e "  ${C}autoxray user link${N} <имя> ${D}[--plain]${N}  ${C}user qr${N} <имя> ${D}[sub|json|links|clash|sing|xhttp|vision|hy2]${N}"
   echo -e "${H}Сеть${N}"
   echo -e "  ${C}autoxray warp${N} register|on|off|status|check|add|del  ${C}warp debug${N} ${D}[--quick]${N} ${D}разбор проблем${N}"
-  echo -e "  ${C}autoxray warp scan${N} ${D}[--apply] [--depth quick|more|all] [--colo FRA,AMS] [--exclude-colo DME]${N}  ${D}самый быстрый endpoint${N}"
+  echo -e "  ${C}autoxray warp scan${N} ${D}[--apply] [--json] [--ipv6] [--sweep-ports] [--depth quick|more|all] [--colo FRA,AMS] [--exclude-colo DME]${N}"
   echo -e "  ${C}autoxray warp soak${N} ${D}[--apply] [--rounds N] [endpoint...]${N}  ${D}стабильность endpoint'ов${N}   ${C}warp renew${N} ${D}новое устройство Cloudflare${N}"
-  echo -e "  ${C}autoxray warp transport${N} masque|wireguard   ${D}WARP через MASQUE (HTTP/3 на 443) вместо WireGuard, экспериментально${N}"
+  echo -e "  ${C}autoxray warp transport${N} masque|masque-h2|wireguard   ${D}MASQUE H3 или H2 на 443, либо WireGuard${N}"
+  echo -e "  ${C}autoxray warp compare${N} [--json]  ${C}warp test-awg${N} --account <файл> [--json]  ${D}пробы MASQUE и WG/AWG 3.1${N}"
   echo -e "  ${C}autoxray warp coldtest${N} ${D}[--idle 200] [--site сайт]${N}  ${D}почему первый запрос после простоя медленный${N}"
   echo -e "  ${C}autoxray debug${N} on [минут]|show [сайт]|off   ${D}временный подробный лог (адреса видны, выключается сам)${N}"
   echo -e "  ${C}autoxray warp nightly${N} on|off  ${C}depth${N} quick|more|all  ${C}threshold${N} <мс>  ${C}rescan${N} now  ${C}hosts${N} <сайты>"
   echo -e "  ${C}autoxray warp ru${N} on|off        ${D}российские сайты через WARP${N}"
-  echo -e "  ${C}autoxray node${N} add <vless://…>|del <имя|id>|list   ${D}(режим моста)${N}"
+  echo -e "  ${C}autoxray node${N} add <vless://…>|del <имя|id>|list|check [имя|id] [--json]   ${D}(режим моста)${N}"
   echo -e "  ${C}autoxray fingerprint${N} <браузер> ${C}telegram${N} set <ссылка>|off|update|remove"
   echo -e "  ${C}autoxray bot${N} setup|status|on|off|add-admin|del-admin|proxy|test|remove   ${D}Telegram-бот администратора и уведомления${N}"
   echo -e "  ${C}autoxray site${N} status|regenerate|set <папка>   ${D}сайт-маскировка: новый дизайн или свой сайт${N}"
@@ -6108,7 +6298,7 @@ usage() {
   echo -e "  ${C}autoxray setup-fail2ban${N}        ${D}включить Fail2ban для SSH или сверить его порты${N}"
   echo -e "  ${C}autoxray hop${N} on [20000-30000]|off|status   ${D}Hysteria2 меняет UDP-порты (port hopping)${N}"
   echo -e "${H}Обслуживание${N}"
-  echo -e "  ${C}autoxray backup${N} [файл]  ${C}restore${N} <файл>  ${C}render${N}  ${D}пересобрать конфиги${N}"
+  echo -e "  ${C}autoxray backup${N} [файл]  ${C}restore${N} [--check|--yes] <файл>  ${C}render${N}  ${D}пересобрать конфиги${N}"
   echo -e "  ${C}autoxray self-update${N} [vX.Y.Z]  ${C}rollback${N} ${D}[list|N]${N}  ${C}geo-update${N}   ${D}обновление со снимком и откатом при сбое${N}"
   echo -e "  ${C}autoxray core${N} list|update [версия]  ${D}ядро Xray: что установлено и что новее${N}"
   echo -e "  ${C}autoxray migrate${N} [имя]         ${D}перенос с autoXRAY 2${N}"

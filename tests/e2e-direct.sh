@@ -274,13 +274,13 @@ autoxray warp stable off >/dev/null   # здесь проверяется выб
 [ "$(autoxray warp candidates all | wc -l)" -ge 3550 ] && pass "глубина all: все адреса диапазонов (около 3500)" || fail "candidates all: $(autoxray warp candidates all | wc -l)"
 printf '120\t1.1.1.1:2408\tFRA\tDE\t3\t3\t30\t100,120,140\n250\t2.2.2.2:2408\tAMS\tNL\t3\t3\t35\t200,250,300\n10040\t9.9.9.9:2408\tDME\tRU\t0\t3\t40\t-,-,-\n' > /tmp/fake1.tsv
 AX_WARP_FAKE_RESULTS=/tmp/fake1.tsv autoxray warp scan 2>&1 | sed 's/\x1b\[[0-9;]*m//g' > /tmp/scan-fake.out
-grep -q 'yandex' /tmp/scan-fake.out && grep -q '1.1.1.1:2408' /tmp/scan-fake.out && grep -q 'RU ✘' /tmp/scan-fake.out && pass "таблица: отклик по российским сайтам и отметка недоступных" || { fail "таблица сканера"; cat /tmp/scan-fake.out; }
+grep -q 'yandex' /tmp/scan-fake.out && grep -q '1.1.1.1:2408' /tmp/scan-fake.out && grep -q 'Допущено 2 из 3' /tmp/scan-fake.out && pass "таблица: отклик по российским сайтам и число допущенных" || { fail "таблица сканера"; cat /tmp/scan-fake.out; }
 AX_WARP_FAKE_RESULTS=/tmp/fake1.tsv autoxray warp scan --exclude-colo FRA 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -q '2.2.2.2' && pass "scan --exclude-colo учитывает фильтр" || fail "фильтр по узлам"
 autoxray warp nightly on >/dev/null; autoxray warp threshold 300 >/dev/null
 autoxray warp on --force >/dev/null 2>&1
 AX_WARP_FAKE_RESULTS=/tmp/fake1.tsv autoxray warp rescan now >/dev/null 2>&1
 [ "$(jq -r .warp.endpoint /etc/autoxray/state.json)" = "1.1.1.1:2408" ] && pass "ночная проверка: выбран самый быстрый (1.1.1.1:2408)" || fail "rescan: endpoint $(jq -r .warp.endpoint /etc/autoxray/state.json)"
-[ "$(jq '.warp.top | length' /etc/autoxray/state.json)" = 3 ] && pass "топ сохранён в настройках" || fail "топ не сохранён"
+[ "$(jq '.warp.top | length' /etc/autoxray/state.json)" = 2 ] && pass "в топе только допустимые endpoint" || fail "топ не сохранён"
 grep -q 'режим full' /etc/autoxray/warp-rescan.log && pass "без сохранённого топа сделан полный проход" || fail "лог: $(tail -n1 /etc/autoxray/warp-rescan.log)"
 check "xray -test после смены endpoint" xray run -test -c /usr/local/etc/xray/config.json
 printf '90\t3.3.3.3:2408\tAMS\tNL\t3\t3\t30\t80,90,100\n' > /tmp/fake2.tsv
@@ -314,8 +314,15 @@ autoxray warp on --force >/dev/null 2>&1; autoxray warp nightly on >/dev/null
 AX_WARP_FAKE_RESULTS=/tmp/sc3.tsv AX_WARP_FAKE_SOAK=/tmp/sk3.tsv autoxray warp rescan now >/dev/null 2>&1
 [ "$(jq -r .warp.endpoint /etc/autoxray/state.json)" = "5.5.5.5:2408" ] && pass "ночная проверка уходит с нестабильного текущего на стабильный, хотя он медленнее" || fail "rescan по стабильности: $(jq -r .warp.endpoint /etc/autoxray/state.json); $(tail -n1 /etc/autoxray/warp-rescan.log)"
 printf '5.5.5.5:2408\t0\t8\t8\t0\t0\t0\n1.1.1.1:2408\t0\t8\t8\t0\t0\t0\n' > /tmp/sk4.tsv
-AX_WARP_FAKE_RESULTS=/tmp/sc1.tsv AX_WARP_FAKE_SOAK=/tmp/sk4.tsv autoxray warp scan --apply >/dev/null 2>&1
-[ "$(jq -r .warp.endpoint /etc/autoxray/state.json)" = "1.1.1.1:2408" ] && pass "если стабильных нет, выбор возвращается к скорости" || fail "запасной выбор: $(jq -r .warp.endpoint /etc/autoxray/state.json)"
+AX_WARP_FAKE_RESULTS=/tmp/sc1.tsv AX_WARP_FAKE_SOAK=/tmp/sk4.tsv autoxray warp scan --apply >/dev/null 2>&1 && fail "scan подтвердил непроверенный endpoint"
+[ "$(jq -r .warp.endpoint /etc/autoxray/state.json)" = "5.5.5.5:2408" ] && pass "если повторную проверку никто не прошёл, активный endpoint сохранён" || fail "изменился endpoint: $(jq -r .warp.endpoint /etc/autoxray/state.json)"
+printf '70\t1.1.1.1:2408\tDME\tRU\t1\t3\t30\t70,-,-\t200,000,000\treachable\n90\t2.2.2.2:2408\tFRA\tDE\t3\t3\t30\t80,90,100\t200,200,200\treachable\n10000\t[2606:4700:d0::1]:2408\t?\t?\t0\t0\t-\t-\t-\ttrace_failed\n' >/tmp/scan-json.tsv
+AX_WARP_FAKE_RESULTS=/tmp/scan-json.tsv autoxray warp scan --json >/tmp/scan.json
+jq -e '.version == 1 and .best == "2.2.2.2:2408" and .results[0].sites[1].status == "request_failed" and .results[2].status == "trace_failed" and .results[2].port == 2408' /tmp/scan.json >/dev/null &&
+  pass "скан JSON ставит 3/3 выше 1/3 и показывает этапы отказа" || fail "warp scan --json"
+AX_WARP_FAKE_RESULTS=/tmp/scan-json.tsv AX_WARP_FAKE_SOAK=/tmp/sk1.tsv autoxray warp scan --apply --exclude-colo DME >/dev/null 2>&1
+[ "$(jq -r .warp.endpoint /etc/autoxray/state.json)" = "2.2.2.2:2408" ] && pass "повторная проверка не возвращает исключённые адреса" || fail "фильтр при повторной проверке"
+
 autoxray warp stable off >/dev/null
 AX_WARP_FAKE_RESULTS=/tmp/sc1.tsv AX_WARP_FAKE_SOAK=/tmp/sk1.tsv autoxray warp scan --apply >/dev/null 2>&1
 [ "$(jq -r .warp.endpoint /etc/autoxray/state.json)" = "1.1.1.1:2408" ] && pass "warp stable off: выбор только по скорости" || fail "stable off"
@@ -338,6 +345,9 @@ jq -e '.warp.masque.endpoint == "162.159.198.2" and .warp.masque.address == ["17
 AX_CURL=/tmp/fakemasque autoxray warp transport masque --force >/tmp/masque2.out 2>&1 && pass "warp transport masque --force включает режим без проверки" || { fail "transport masque --force"; tail -n 5 /tmp/masque2.out; }
 jq -e '.outbounds[] | select(.tag == "warp") | .protocol == "masque" and .settings.address == "162.159.198.2" and .settings.port == 443 and .streamSettings.network == "masque" and .streamSettings.tlsSettings.serverName == "consumer-masque.cloudflareclient.com" and (.streamSettings.masqueSettings.warp.address | length) == 2' /usr/local/etc/xray/config.json >/dev/null && pass "исходящее warp в конфиге Xray: masque, SNI Cloudflare, ключ и адреса" || fail "outbound masque: $(jq -c '.outbounds[] | select(.tag == "warp")' /usr/local/etc/xray/config.json | cut -c1-200)"
 check "xray -test принимает конфиг с MASQUE" xray run -test -c /usr/local/etc/xray/config.json
+AX_CURL=/tmp/fakemasque autoxray warp transport masque-h2 --force >/tmp/masque-h2.out 2>&1 &&
+  jq -e 'any(.outbounds[]; .tag == "warp" and .streamSettings.tlsSettings.alpn == ["h2"])' /usr/local/etc/xray/config.json >/dev/null &&
+  xray run -test -c /usr/local/etc/xray/config.json >/dev/null 2>&1 && pass "Xray принимает MASQUE с ALPN h2" || fail "MASQUE HTTP/2"
 autoxray warp scan >/dev/null 2>&1 && fail "scan в режиме MASQUE выполнился" || pass "в режиме MASQUE перебор адресов WireGuard отключён"
 autoxray warp status | sed 's/\x1b\[[0-9;]*m//g' | grep -q 'masque' && pass "warp status показывает транспорт" || fail "status транспорта"
 autoxray warp transport wireguard >/dev/null 2>&1; jq -e '.outbounds[] | select(.tag == "warp") | .protocol == "wireguard"' /usr/local/etc/xray/config.json >/dev/null && pass "возврат на WireGuard" || fail "возврат на WireGuard"
@@ -1042,6 +1052,29 @@ kill "$MOCK" 2>/dev/null; unset AX_TG_API AX_TG_POLL AX_TG_TIMEOUT
 
 step "Бэкап и повторный render идемпотентен"
 autoxray backup /tmp/bk.tar.gz >/dev/null && check "бэкап создан" test -s /tmp/bk.tar.gz
+check "restore --check принимает резервную копию" autoxray restore --check /tmp/bk.tar.gz
+cp /etc/autoxray/state.json /tmp/restore-before.json
+check "restore восстанавливает и проверяет подписку" autoxray restore --yes /tmp/bk.tar.gz
+check "restore сохраняет данные пользователей" cmp /tmp/restore-before.json /etc/autoxray/state.json
+cat >/tmp/restore-fail-curl <<'SH'
+#!/bin/bash
+exit 1
+SH
+chmod +x /tmp/restore-fail-curl
+autoxray fingerprint safari >/dev/null
+cp /etc/autoxray/state.json /tmp/restore-previous.json
+AX_CURL=/tmp/restore-fail-curl autoxray restore --yes /tmp/bk.tar.gz >/tmp/restore-failure.log 2>&1 &&
+  fail "restore сообщил об успехе при неработающей подписке" ||
+  { cmp -s /tmp/restore-previous.json /etc/autoxray/state.json && pass "restore вернул предыдущее состояние при сбое проверки" ||
+    { fail "restore не вернул предыдущие файлы"; tail -n 20 /tmp/restore-failure.log; }; }
+
+step "Проверка подписки по User-Agent и реальная передача через профили"
+sub_rc=0
+AX_DIAG_TARGET=http://93.184.216.34:8080/generate_204 AX_DIAG_CA=/tmp/ca/ca.pem autoxray sub check alice >/tmp/sub-check.log 2>&1 || sub_rc=$?
+if [[ $sub_rc == 1 ]] || ! grep -Eq 'xhttp.* · ok' /tmp/sub-check.log || ! grep -Eq 'raw.* · ok' /tmp/sub-check.log || ! grep -Eq 'hysteria.* · ok' /tmp/sub-check.log; then
+  fail "sub check: транспорт или выдача по User-Agent"; cat /tmp/sub-check.log
+else pass "sub check: выдача и соединение через XHTTP, Vision и Hysteria2"; fi
+
 md5_before=$(md5sum /usr/local/etc/xray/config.json | cut -d' ' -f1)
 autoxray render
 [ "$md5_before" = "$(md5sum /usr/local/etc/xray/config.json | cut -d' ' -f1)" ] && pass "повторный render ничего не меняет" || fail "render не идемпотентен (dummy-ключи?)"
