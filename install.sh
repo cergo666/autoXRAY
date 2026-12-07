@@ -24,35 +24,108 @@ RAW="${AUTOXRAY_RAW:-https://raw.githubusercontent.com/cergo666/autoXRAY}/$AX_RE
 SUMS_URL="${AX_SUMS_BASE:-https://github.com/cergo666/autoXRAY/releases/download}/$AX_REF/FILES.sha256"
 XRAY_VERSION="${AX_XRAY_VERSION:-v26.10.31}"
 
-echo -e "${GRN}autoXRAY $AX_RELEASE (источник: $AX_REF) ${NC}"
-sleep 1
-
 die() { echo -e "${RED}❌ $*${NC}" >&2; exit 1; }
 
-[[ $EUID -eq 0 ]] || die "Скрипту нужны root права!"
+INSTALL_UI=auto
+case ${1:-} in
+    --wizard) INSTALL_UI=wizard; shift ;;
+    --plain) INSTALL_UI=plain; shift ;;
+    --help|-h)
+        echo "Использование: bash install.sh [--wizard|--plain] [домен [vless://узел ...]]"
+        exit 0 ;;
+esac
+if [[ $INSTALL_UI == auto ]]; then
+    INSTALL_UI=plain
+    if [[ -t 0 && -t 1 && ${TERM:-dumb} != dumb && -z ${AX_TG:-}${AX_FP:-}${AX_USER:-}${AX_WARP:-} ]]; then
+        INSTALL_UI=wizard
+    fi
+fi
+[[ $INSTALL_UI != wizard || ( -t 0 && -t 1 && ${TERM:-dumb} != dumb ) ]] || die "Для мастера нужен интерактивный терминал."
 
+[[ $EUID -eq 0 ]] || die "Скрипту нужны root права!"
 . /etc/os-release 2>/dev/null
 [[ "$ID" =~ ^(debian|ubuntu)$ ]] || die "Поддерживаются только Debian и Ubuntu!"
-[[ "$ID" == "ubuntu" ]] && echo -e "${YEL}⚠️ Внимание: запуск на Ubuntu. Рекомендованная система: Debian 12/13.${NC}"
 
-DOMAIN=$1
-[[ -n "$DOMAIN" ]] || die "Домен не задан. Пример: bash install.sh vpn.example.com"
-shift
+install_stage() {
+    printf '\n %b▌ %s%b  %s\n' "$BOLD$CYAN" "$1" "$NC" "$2"
+}
+
+# Самодостаточное меню: к моменту первого экрана пакеты ещё не устанавливались.
+install_menu() {
+    local var=$1 title=$2 current=$3 key rest i count
+    shift 3; count=$#
+    local items=("$@")
+    printf '\n %b%s%b  %b↑↓ · Enter · цифра · q%b\n' "$BOLD" "$title" "$NC" "$DIM" "$NC"
+    while :; do
+        for ((i = 0; i < count; i++)); do
+            if ((i == current)); then printf '\033[2K  %b› %s%b\n' '\033[7m' "${items[i]}" "$NC"
+            else printf '\033[2K    %d. %s\n' "$((i + 1))" "${items[i]}"; fi
+        done
+        IFS= read -rsn1 key || die "Установка отменена."
+        case $key in
+            '') printf -v "$var" '%s' "$current"; return ;;
+            q) die "Установка отменена." ;;
+            $'\033')
+                IFS= read -rsn2 -t 0.3 rest
+                case $rest in
+                    '[A') current=$(( (current + count - 1) % count )) ;;
+                    '[B') current=$(( (current + 1) % count )) ;;
+                    '') die "Установка отменена." ;;
+                esac ;;
+            [1-9]) if ((key <= count)); then printf -v "$var" '%s' "$((key - 1))"; return; fi ;;
+        esac
+        printf '\033[%dA' "$count"
+    done
+}
+
+if [[ $INSTALL_UI == wizard ]]; then
+    printf '%b\n' "${CYAN}  ╭──────────────────────────────────────────╮${NC}"
+    printf '%b  │%b  %-40s%b│%b\n' "$CYAN" "$BOLD" "autoXRAY $AX_RELEASE" "$CYAN" "$NC"
+    printf '%b\n' "${CYAN}  ╰──────────────────────────────────────────╯${NC}"
+    printf '    Мастер установки · %s %s · %s\n' "$ID" "${VERSION_ID:-}" "$AX_REF"
+else
+    echo -e "${CYAN}${BOLD}  autoXRAY $AX_RELEASE${NC}  ${DIM}· $ID ${VERSION_ID:-} · $AX_REF${NC}"
+fi
+DOMAIN=${1:-}
+if [[ $# -gt 0 ]]; then shift; fi
 VLESS_URLS=("$@")
+AX_STATE=/etc/autoxray/state.json
+EXISTING_MODE=
+if [[ -f $AX_STATE ]] && command -v jq >/dev/null; then
+    EXISTING_MODE=$(jq -er '.mode // "direct"' "$AX_STATE") || die "Не удалось прочитать существующую установку."
+    if [[ $INSTALL_UI == wizard && -z $DOMAIN ]]; then DOMAIN=$(jq -r '.domain // empty' "$AX_STATE"); fi
+fi
+if [[ $INSTALL_UI == wizard && -z $DOMAIN ]]; then
+    read -r -p " Домен сервера: " DOMAIN || die "Установка отменена."
+fi
+[[ -n "$DOMAIN" ]] || die "Домен не задан. Пример: bash install.sh vpn.example.com"
+[[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "Недопустимое имя домена: $DOMAIN"
+
 INIT_MODE=direct
 INIT_NODES=()
-if [ ${#VLESS_URLS[@]} -gt 0 ]; then
+if [[ $INSTALL_UI == wizard && -z $EXISTING_MODE && ${#VLESS_URLS[@]} -eq 0 ]]; then
+    install_menu choice "Режим работы" 0 "Direct · сервер для клиентов" "RU → EU · российский вход и EU-выходы"
+    if ((choice == 1)); then
+        while :; do
+            read -rs -p " VLESS-ссылка EU (Enter завершает список): " link || die "Установка отменена."
+            printf '\n'
+            [[ -n $link ]] || break
+            [[ $link == vless://* ]] || die "Ссылка EU должна начинаться с vless://."
+            VLESS_URLS+=("$link")
+        done
+        (("${#VLESS_URLS[@]}" > 0)) || die "Для режима RU → EU нужен хотя бы один EU-узел."
+    fi
+fi
+if ((${#VLESS_URLS[@]} > 0)); then
     INIT_MODE=bridge
     for u in "${VLESS_URLS[@]}"; do
-        [[ "$u" == vless://* ]] || die "Неверная ссылка (ожидается vless://...): $u"
+        [[ "$u" == vless://* ]] || die "Неверная ссылка EU (ожидается vless://...)."
         INIT_NODES+=(--node "$u")
     done
-    echo -e "${GRN}Режим моста RU -> EU, узлов: ${#VLESS_URLS[@]}${NC}"
 fi
-[[ "$DOMAIN" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "Недопустимое имя домена: $DOMAIN"
-# повторная установка: режим берётся из прежней (в режиме моста вопросы про WARP не нужны)
-if [ -f /etc/autoxray/state.json ] && command -v jq >/dev/null && [ "$(jq -r '.mode // "direct"' /etc/autoxray/state.json 2>/dev/null)" = bridge ]; then
-    INIT_MODE=bridge
+INIT_MODE=${EXISTING_MODE:-$INIT_MODE}
+if [[ -n $EXISTING_MODE && $(jq -r .domain "$AX_STATE") != "$DOMAIN" ]]; then
+    die "На сервере уже настроен другой домен. Проверьте $AX_STATE."
 fi
 
 # fetch <путь в репозитории> — печатает файл в stdout (локальная копия или raw.githubusercontent)
@@ -64,15 +137,125 @@ fetch() {
 ask() {
     local var=$1 prompt=$2 def=$3 val
     if [[ -n "${!var}" ]]; then return; fi
-    read -r -p "$(echo -e "${YEL}${prompt}${NC} ")" val
+    if ! read -r -p "$(echo -e "${YEL}${prompt}${NC} ")" val && [[ $INSTALL_UI == wizard ]]; then
+        die "Установка отменена."
+    fi
     printf -v "$var" '%s' "${val:-$def}"
 }
+
+# ==========================================
+# Вопросы
+# ==========================================
+install_options() {
+    if [[ $INSTALL_UI == wizard ]]; then
+        if [[ -z $AX_TG ]]; then
+            install_menu choice "Telegram Web Proxy" 0 "Установить" "Пропустить"
+            AX_TG=y; [[ $choice == 1 ]] && AX_TG=n
+        fi
+        if [[ -z $AX_FP ]]; then
+            install_menu choice "TLS fingerprint" 1 Chrome Firefox Safari iOS Android Edge 360 QQ
+            AX_FP=$((choice + 1))
+        fi
+        if [[ $INIT_MODE == direct && -z $AX_WARP ]]; then
+            install_menu choice "Выход Cloudflare WARP" 0 "Выключен" "Только выбранные домены" "Российские сайты на сервере"
+            warp_choices=(n y ru); AX_WARP=${warp_choices[choice]}
+        fi
+    fi
+    ask AX_TG "Устанавливать Web Proxy для Telegram? (y/n, по умолчанию y):" y
+    [[ "$AX_TG" =~ ^[Yy]$ ]] && INSTALL_MTP=true || INSTALL_MTP=false
+
+    if [ -z "$AX_FP" ]; then
+        echo -e "\n${YEL}Выберите TLS fingerprint для маскировки трафика:${NC}"
+        echo "1) chrome    3) safari   5) android   7) 360"
+        echo "2) firefox   4) ios      6) edge      8) qq"
+        read -r -p "Введите номер [1-8] (по умолчанию 2 - firefox): " AX_FP
+    fi
+    case $AX_FP in
+        1) fpBro="chrome" ;;   3) fpBro="safari" ;;  5) fpBro="android" ;; 7) fpBro="360" ;;
+        2) fpBro="firefox" ;;  4) fpBro="ios" ;;     6) fpBro="edge" ;;    8) fpBro="qq" ;;
+        chrome|firefox|safari|ios|android|edge|360|qq) fpBro=$AX_FP ;;
+        *) fpBro="firefox" ;;
+    esac
+
+    ask AX_USER "Имя первого пользователя (латиница, цифры, _ -; по умолчанию main):" main
+    [[ "$AX_USER" =~ ^[A-Za-z0-9_-]{1,24}$ ]] || die "Недопустимое имя пользователя: $AX_USER"
+
+    WARP_MODE=off
+    if [ "$INIT_MODE" = direct ]; then
+        if [ -z "$AX_WARP" ]; then
+            echo -e "\n${BOLD}${YEL}Cloudflare WARP${NC}"
+            echo "  Часть трафика сервер сможет выпускать не напрямую, а через сеть Cloudflare."
+            echo "  Это касается только того, что дошло до сервера. Что клиент отправит на сервер, решает его маршрутизация."
+            echo -e "  ${CYAN}n${NC}   не нужен"
+            echo -e "  ${CYAN}y${NC}   включить, нужные сайты вы добавите сами: ${DIM}autoxray warp add сайт.com${NC}"
+            echo -e "  ${CYAN}ru${NC}  включить и пускать через WARP российские сайты, которые дошли до сервера"
+            echo -e "      ${DIM}Клиенты с маршрутизацией (подписка) российские сайты на сервер не шлют, они открываются напрямую.${NC}"
+            echo -e "      ${DIM}Чтобы такой клиент слал их на сервер: autoxray user set имя --ru server${NC}"
+            echo -e "      ${DIM}Клиенты без маршрутизации (ссылка vless:// в роутере) отправляют на сервер всё, что вы им настроили.${NC}"
+        fi
+        ask AX_WARP "Ваш выбор [n]:" n
+        case $AX_WARP in y|Y) WARP_MODE=on ;; ru|RU) WARP_MODE=ru ;; esac
+    fi
+
+    WARP_DEPTH=quick
+    WARP_NIGHTLY=on
+    if [ "$WARP_MODE" != off ]; then
+        if [[ $INSTALL_UI == wizard && -z $AX_WARP_SCAN ]]; then
+            install_menu choice "Глубина поиска WARP" 0 "Быстрая" "Подробная" "Все IPv4-адреса"
+            AX_WARP_SCAN=$((choice + 1))
+        fi
+        if [ -z "$AX_WARP_SCAN" ]; then
+            echo -e "\n${BOLD}${YEL}Поиск самого быстрого адреса WARP${NC}"
+            echo "  У Cloudflare тысячи адресов WARP, от выбранного зависит задержка. Скорость меряется через туннель на российских сайтах (yandex.ru, vk.ru, rutube.ru)."
+            echo -e "  ${CYAN}1${NC}  быстро: по одному адресу из каждого диапазона, около 15 адресов, несколько секунд"
+            echo -e "  ${CYAN}2${NC}  подробно: по 20 адресов из диапазона, около 280, 1-3 минуты"
+            echo -e "  ${CYAN}3${NC}  все адреса диапазонов, около 3500, может занять десятки минут"
+            echo "  После замера скорости три самых быстрых проверяются на стабильность (серия запросов с паузой), это ещё 2-3 минуты."
+        fi
+        ask AX_WARP_SCAN "Ваш выбор [1]:" 1
+        case $AX_WARP_SCAN in 2|more) WARP_DEPTH="more" ;; 3|all) WARP_DEPTH="all" ;; esac
+        if [ -z "$AX_WARP_NIGHT" ]; then
+            echo -e "\n  Каждую ночь можно перепроверять 15 лучших адресов. Если все медленнее 300 мс, пересканируется весь выбранный набор,"
+            echo "  и запомнится новый лучший адрес (Xray при этом перезапускается, только если адрес заметно лучше текущего)."
+        fi
+        ask AX_WARP_NIGHT "Включить ночную проверку? (Y/n) [Y]:" Y
+        [[ "$AX_WARP_NIGHT" =~ ^[Nn]$ ]] && WARP_NIGHTLY=off
+    fi
+
+    if [[ $INSTALL_UI == wizard ]]; then
+        install_stage "План" "Проверьте параметры установки"
+        printf '   Домен          %s\n   Режим          %s\n   Первый клиент  %s\n   Fingerprint    %s\n   Telegram       %s\n   WARP           %s\n' \
+            "$DOMAIN" "$INIT_MODE" "$AX_USER" "$fpBro" "$AX_TG" "$WARP_MODE"
+        if [[ -n $EXISTING_MODE ]]; then
+            echo "   Используются параметры и пользователи существующей установки."
+        elif [[ $INIT_MODE == bridge ]]; then
+            printf '   EU-узлов       %d\n' "${#VLESS_URLS[@]}"
+        fi
+        DNS_PREVIEW=$(timeout 5 getent ahostsv4 "$DOMAIN" | awk '{print $1}' | sort -u | paste -sd ' ' -)
+        printf '   DNS A          %s\n' "${DNS_PREVIEW:-адрес не найден}"
+        if command -v ss >/dev/null; then
+            PORT_PREVIEW=$(ss -H -ltnu '( sport = :80 or sport = :443 )' 2>/dev/null)
+            if [[ -n $PORT_PREVIEW ]]; then
+                echo "   Локальные слушатели на 80/443"
+                printf '%s\n' "$PORT_PREVIEW" | sed 's/^/     /'
+            else
+                echo "   Локальных слушателей на 80/443 нет."
+            fi
+        fi
+        install_menu choice "Применить этот план?" 0 "Начать установку" "Отмена"
+        [[ $choice == 0 ]] || die "Установка отменена."
+    fi
+
+}
+
+[[ $INSTALL_UI != wizard ]] || install_options
 
 # ==========================================
 # Пакеты и nginx
 # ==========================================
 KEYRING_PKG=$([ "$ID" = "ubuntu" ] && echo "ubuntu-keyring" || echo "debian-archive-keyring")
 
+install_stage "1/6" "Системные пакеты и nginx"
 echo -e "${YEL}Подготовка официального репозитория Nginx для $ID ($VERSION_CODENAME)...${NC}"
 apt-get update || die "apt-get update не выполнен"
 apt-get install -y curl gnupg2 ca-certificates lsb-release "$KEYRING_PKG" jq dnsutils openssl wget tar socat cron gettext-base qrencode util-linux git openssh-client python3 \
@@ -86,7 +269,7 @@ gpg --show-keys --with-colons "$NGINX_KEY_TMP" 2>/dev/null \
     | awk -F: '$1 == "fpr" { print toupper($10) }' \
     | grep -qx "$NGINX_KEY_FINGERPRINT" \
     || die "Отпечаток ключа nginx.org не совпал с опубликованным: ключ не установлен."
-gpg --dearmor --yes -o /usr/share/keyrings/nginx-archive-keyring.gpg "$NGINX_KEY_TMP" \
+gpg --batch --dearmor --yes -o /usr/share/keyrings/nginx-archive-keyring.gpg "$NGINX_KEY_TMP" </dev/null \
     || die "Не удалось преобразовать ключ nginx.org"
 rm -f "$NGINX_KEY_TMP"
 
@@ -123,68 +306,9 @@ if [ "$MATCH" != true ]; then
 fi
 
 # ==========================================
-# Вопросы
-# ==========================================
-ask AX_TG "Устанавливать Web Proxy для Telegram? (y/n, по умолчанию y):" y
-[[ "$AX_TG" =~ ^[Yy]$ ]] && INSTALL_MTP=true || INSTALL_MTP=false
-
-if [ -z "$AX_FP" ]; then
-    echo -e "\n${YEL}Выберите TLS fingerprint для маскировки трафика:${NC}"
-    echo "1) chrome    3) safari   5) android   7) 360"
-    echo "2) firefox   4) ios      6) edge      8) qq"
-    read -r -p "Введите номер [1-8] (по умолчанию 2 - firefox): " AX_FP
-fi
-case $AX_FP in
-    1) fpBro="chrome" ;;   3) fpBro="safari" ;;  5) fpBro="android" ;; 7) fpBro="360" ;;
-    2) fpBro="firefox" ;;  4) fpBro="ios" ;;     6) fpBro="edge" ;;    8) fpBro="qq" ;;
-    chrome|firefox|safari|ios|android|edge|360|qq) fpBro=$AX_FP ;;
-    *) fpBro="firefox" ;;
-esac
-
-ask AX_USER "Имя первого пользователя (латиница, цифры, _ -; по умолчанию main):" main
-[[ "$AX_USER" =~ ^[A-Za-z0-9_-]{1,24}$ ]] || die "Недопустимое имя пользователя: $AX_USER"
-
-WARP_MODE=off
-if [ "$INIT_MODE" = direct ]; then
-    if [ -z "$AX_WARP" ]; then
-        echo -e "\n${BOLD}${YEL}Cloudflare WARP${NC}"
-        echo "  Часть трафика сервер сможет выпускать не напрямую, а через сеть Cloudflare."
-        echo "  Это касается только того, что дошло до сервера. Что клиент отправит на сервер, решает его маршрутизация."
-        echo -e "  ${CYAN}n${NC}   не нужен"
-        echo -e "  ${CYAN}y${NC}   включить, нужные сайты вы добавите сами: ${DIM}autoxray warp add сайт.com${NC}"
-        echo -e "  ${CYAN}ru${NC}  включить и пускать через WARP российские сайты, которые дошли до сервера"
-        echo -e "      ${DIM}Клиенты с маршрутизацией (подписка) российские сайты на сервер не шлют, они открываются напрямую.${NC}"
-        echo -e "      ${DIM}Чтобы такой клиент слал их на сервер: autoxray user set имя --ru server${NC}"
-        echo -e "      ${DIM}Клиенты без маршрутизации (ссылка vless:// в роутере) отправляют на сервер всё, что вы им настроили.${NC}"
-    fi
-    ask AX_WARP "Ваш выбор [n]:" n
-    case $AX_WARP in y|Y) WARP_MODE=on ;; ru|RU) WARP_MODE=ru ;; esac
-fi
-
-WARP_DEPTH=quick
-WARP_NIGHTLY=on
-if [ "$WARP_MODE" != off ]; then
-    if [ -z "$AX_WARP_SCAN" ]; then
-        echo -e "\n${BOLD}${YEL}Поиск самого быстрого адреса WARP${NC}"
-        echo "  У Cloudflare тысячи адресов WARP, от выбранного зависит задержка. Скорость меряется через туннель на российских сайтах (yandex.ru, vk.ru, rutube.ru)."
-        echo -e "  ${CYAN}1${NC}  быстро: по одному адресу из каждого диапазона, около 15 адресов, несколько секунд"
-        echo -e "  ${CYAN}2${NC}  подробно: по 20 адресов из диапазона, около 280, 1-3 минуты"
-        echo -e "  ${CYAN}3${NC}  все адреса диапазонов, около 3500, может занять десятки минут"
-        echo "  После замера скорости три самых быстрых проверяются на стабильность (серия запросов с паузой), это ещё 2-3 минуты."
-    fi
-    ask AX_WARP_SCAN "Ваш выбор [1]:" 1
-    case $AX_WARP_SCAN in 2|more) WARP_DEPTH="more" ;; 3|all) WARP_DEPTH="all" ;; esac
-    if [ -z "$AX_WARP_NIGHT" ]; then
-        echo -e "\n  Каждую ночь можно перепроверять 15 лучших адресов. Если все медленнее 300 мс, пересканируется весь выбранный набор,"
-        echo "  и запомнится новый лучший адрес (Xray при этом перезапускается, только если адрес заметно лучше текущего)."
-    fi
-    ask AX_WARP_NIGHT "Включить ночную проверку? (Y/n) [Y]:" Y
-    [[ "$AX_WARP_NIGHT" =~ ^[Nn]$ ]] && WARP_NIGHTLY=off
-fi
-
-# ==========================================
 # Ядро: BBR, лимиты
 # ==========================================
+[[ $INSTALL_UI != plain ]] || install_options
 cat <<EOF > /etc/sysctl.d/999-autoXRAY.conf
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
@@ -209,6 +333,7 @@ echo -e "${GRN}Лимиты применены. Текущий ulimit -n: $(ulim
 # ==========================================
 # CLI autoxray, шаблоны, сайт-маскировка
 # ==========================================
+install_stage "2/6" "autoXRAY и шаблоны"
 echo -e "${YEL}Устанавливаем autoxray...${NC}"
 RELEASE_FILES=(autoxray templates/sub.html templates/nginx.conf templates/report.html templates/gen_page.sh templates/server_rules.py
                components/telegram/install.sh components/telegram/update.sh components/telegram/uninstall.sh components/telegram/artifacts.sh)
@@ -279,6 +404,7 @@ bash "$STAGE/templates/gen_page.sh" "$WEB_PATH" "$AUTH_PATH" || echo -e "${YEL}�
 # Xray
 # ==========================================
 # Установщик Xray закреплён на commit и SHA-256 проверяется перед запуском.
+install_stage "3/6" "Ядро Xray"
 XRAY_INSTALLER=$(mktemp)
 XRAY_INSTALLER_URL="${AX_XRAY_INSTALLER:-https://raw.githubusercontent.com/XTLS/Xray-install/04e6f3bd9534811ed901a48c47b2c042dd64eb3a/install-release.sh}"
 XRAY_INSTALLER_SHA256="${AX_XRAY_INSTALLER_SHA256:-934ecb26ded1089f849ac238d5170f1159fe4b6ca300d4f1e67730bd41fe58cf}"
@@ -294,6 +420,7 @@ command -v xray >/dev/null || die "Xray не найден после устан�
 # ==========================================
 # ACME.SH (сертификат)
 # ==========================================
+install_stage "4/6" "Сертификат HTTPS"
 CONFIG_PATH="/etc/nginx/conf.d/default.conf"
 mkdir -p /var/www/html
 
@@ -395,6 +522,7 @@ export socksUser socksPasw
 # ==========================================
 # Telegram Web Proxy
 # ==========================================
+install_stage "5/6" "Службы, WARP и подписки"
 if [ "$INSTALL_MTP" = true ]; then
     echo -e "\n\n${GRN}Устанавливаем Telegram Web Proxy ${NC}"
     # shellcheck disable=SC1090
@@ -433,11 +561,14 @@ fi
 # ==========================================
 # Итог
 # ==========================================
+install_stage "6/6" "Проверка результата"
+autoxray selfcheck || die "Установка выполнена, но итоговая проверка служб или подписки завершилась ошибкой. Выполните autoxray doctor."
 echo -e "\n${BOLD}${MAG}🎉 Установка завершена${NC}"
 autoxray status
 
 echo -e "\n${BOLD}${YEL}Первый пользователь «$AX_USER»${NC}"
 autoxray user link "$AX_USER"
+if [[ $INSTALL_UI == wizard ]]; then autoxray user qr "$AX_USER"; fi
 
 echo -e "${BOLD}${MAG}▌📱 Куда вставить подписку${NC}"
 echo -e "  iOS / macOS ${DIM}—${NC} Happ, v2rayTun"
