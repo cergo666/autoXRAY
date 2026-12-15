@@ -17,7 +17,7 @@ BOLD='\033[1m'
 DIM='\033[2m'
 NC='\033[0m'
 
-AX_RELEASE="3.15.0"
+AX_RELEASE="3.15.1"
 AX_REF_DEFAULT="main"   # при выпуске релиза заменяется на тег (см. .github/workflows/release.yml)
 AX_REF="${AUTOXRAY_REF:-$AX_REF_DEFAULT}"
 RAW="${AUTOXRAY_RAW:-https://raw.githubusercontent.com/cergo666/autoXRAY}/$AX_REF"
@@ -470,21 +470,30 @@ SIGNERS
 fi
 [ -f "$ACME_BIN" ] || die "Не удалось установить acme.sh!"
 
-RET=0
-if ! "$ACME_BIN" --list | grep -q "$DOMAIN"; then
+ACME_CERT_DIR="${CERT_HOME:-${LE_CONFIG_HOME:-${ACME_BIN%/*}}}/${DOMAIN}_ecc"
+acme_cert_ready() {
+    [[ -s "$ACME_CERT_DIR/$DOMAIN.key" ]] &&
+        openssl x509 -in "$ACME_CERT_DIR/fullchain.cer" -noout -checkend 0 >/dev/null 2>&1
+}
+
+if acme_cert_ready; then
+    echo -e "${GRN}Сертификат для $DOMAIN уже существует в acme.sh.${NC}"
+else
+    ACME_ISSUE_ARGS=(--issue -d "$DOMAIN" -w /var/www/html --keylength ec-256)
+    if [[ -f "$ACME_CERT_DIR/$DOMAIN.conf" ]]; then
+        # Сохранённое время продления может помешать выпуску, даже если файлов уже нет.
+        echo -e "${YEL}В acme.sh нет пригодного ECC-сертификата для $DOMAIN. Повторяем выпуск.${NC}"
+        ACME_ISSUE_ARGS+=(--force)
+    fi
     "$ACME_BIN" --register-account -m "mail@$DOMAIN" --server zerossl
     echo -e "\n${YEL}Выпуск сертификата (сначала ZeroSSL, затем Let's Encrypt)...${NC}"
-    "$ACME_BIN" --issue -d "$DOMAIN" -w /var/www/html --server zerossl --keylength ec-256
-    RET=$?
-    if [ $RET -ne 0 ]; then
+    if ! "$ACME_BIN" "${ACME_ISSUE_ARGS[@]}" --server zerossl; then
         echo -e "${YEL}ZeroSSL не ответил, пробуем через Let's Encrypt...${NC}"
-        "$ACME_BIN" --issue -d "$DOMAIN" -w /var/www/html --server letsencrypt --keylength ec-256
-        RET=$?
+        "$ACME_BIN" "${ACME_ISSUE_ARGS[@]}" --server letsencrypt \
+            || die "Не удалось выпустить сертификат через acme.sh"
     fi
-else
-    echo -e "${GRN}Сертификат для $DOMAIN уже существует в acme.sh.${NC}"
+    acme_cert_ready || die "acme.sh не сохранил действующий ECC-сертификат и ключ для $DOMAIN"
 fi
-[ $RET -eq 0 ] || die "Не удалось выпустить сертификат через acme.sh"
 
 # Закрытый ключ читает только root и группа, под которой работает xray (раньше было 644 для всех)
 XRAY_USER=$(systemctl show xray -p User --value 2>/dev/null); XRAY_USER=${XRAY_USER:-nobody}

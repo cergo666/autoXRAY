@@ -34,6 +34,12 @@ step "Окружение: сертификат (его «выпустит» за
 mkdir -p /var/lib/xray/cert /root/.acme.sh
 setup_tls "$DOMAIN"
 cp /opt/autoxray/tests/stubs/acme.sh /root/.acme.sh/acme.sh
+if [ "$scenario" = fresh ]; then
+    step "Незавершённый выпуск acme.sh: запись есть, fullchain отсутствует"
+    mkdir -p "/root/.acme.sh/${DOMAIN}_ecc"
+    printf "Le_Domain='%s'\nLe_NextRenewTime='2147483647'\n" "$DOMAIN" > "/root/.acme.sh/${DOMAIN}_ecc/$DOMAIN.conf"
+    cp /var/lib/xray/cert/privkey.pem "/root/.acme.sh/${DOMAIN}_ecc/$DOMAIN.key"
+fi
 start_target
 
 mkdir -p /etc/fail2ban
@@ -92,6 +98,7 @@ step "Повторный запуск install.sh сохраняет пользо
 uuid_before=$(jq -r '.users[0].uuid' /etc/autoxray/state.json)
 fail2ban_status_before=$(sha256sum <"$AX_TEST_F2B_STATUS_LOG")
 run_install 1 y y && pass "повторный install.sh успешен" || { fail "повторный install.sh упал"; tail -n 15 /tmp/install.log; }
+grep -qF "Сертификат для $DOMAIN уже существует" /tmp/install.log && pass "действующий сертификат переиспользован" || fail "повторный выпуск сертификата"
 [ "$uuid_before" = "$(jq -r '.users[0].uuid' /etc/autoxray/state.json)" ] && pass "UUID не изменился при повторном запуске" || fail "UUID изменился"
 [ "$(sha256sum </etc/fail2ban/jail.local)" = "$fail2ban_before" ] && pass "существующие настройки Fail2ban сохранены" || fail "конфигурация Fail2ban изменилась"
 [ "$(sha256sum <"$AX_TEST_F2B_STATUS_LOG")" = "$fail2ban_status_before" ] && pass "повторная установка пропустила Fail2ban" || fail "Fail2ban проверен повторно"
