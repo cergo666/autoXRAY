@@ -9,7 +9,7 @@ set -uo pipefail
 # bash >= 5.2: '&' в замене ${var//a/b} — спецсимвол; ссылки содержат '&'
 shopt -u patsub_replacement 2>/dev/null || true
 
-AX_VERSION="3.15.1"
+AX_VERSION="3.16.0"
 AX_REPO="cergo666/autoXRAY"
 XRAY_TESTED="v26.10.31"          # версия ядра, с которой этот релиз проверен тестами
 XRAY_RULES_MIN="v26.10.31"       # Freedom finalRules проверяет фактический адрес соединения
@@ -2244,6 +2244,304 @@ cmd_setup_fail2ban() {
   ) 8>"$F2B_RUN_DIR/fail2ban-setup.lock"
 }
 
+F2B_STATS="${AX_F2B_STATS:-$AX_ETC/fail2ban-stats.json}"
+F2B_IGNORE_FILE="${AX_F2B_IGNORE_FILE:-/etc/fail2ban/jail.d/91-autoxray-ignoreip.local}"
+
+f2b_valid_ignore_target() {
+  python3 -c '
+import ipaddress
+import sys
+
+raw = (sys.argv[1] if len(sys.argv) > 1 else "").strip()
+if not raw or "%" in raw or any(c.isspace() for c in raw):
+    sys.exit(1)
+try:
+    net = ipaddress.ip_network(raw, strict=False)
+except ValueError:
+    sys.exit(1)
+print(str(net.network_address) if net.num_addresses == 1 else str(net))
+' "${1:-}" 2>/dev/null
+}
+
+f2b_ignore_list() {
+  local raw tok norm
+  raw=$(f2b_client get sshd ignoreip 2>/dev/null) || return 1
+  while IFS= read -r tok; do
+    [[ -n $tok ]] || continue
+    norm=$(f2b_valid_ignore_target "$tok") && printf '%s\n' "$norm"
+  done < <(awk '{
+    for (i = 1; i <= NF; i++) {
+      if ($i ~ /^[0-9A-Fa-f.:/]+$/ && ($i ~ /\./ || $i ~ /:/)) print $i
+    }
+  }' <<<"$raw") | awk '!seen[$0]++'
+}
+
+f2b_ignore_write_file() {
+  local dir tmp entries=() t
+  dir=${F2B_IGNORE_FILE%/*}
+  mkdir -p -- "$dir" || return 1
+  for t in "127.0.0.1/8" "::1" "$@"; do
+    [[ -n $t ]] || continue
+    case " ${entries[*]} " in *" $t "*) continue ;; esac
+    entries+=("$t")
+  done
+  tmp=$(mktemp -- "$dir/.autoxray-ignore.XXXXXX") || return 1
+  if ( umask 022; printf '[sshd]\nignoreip = %s\n' "${entries[*]}" >"$tmp" ) && mv -fT -- "$tmp" "$F2B_IGNORE_FILE"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+f2b_ignore_add() {
+  local target norm ign_list=()
+  target=${1:-}
+  norm=$(f2b_valid_ignore_target "$target") || return 2
+  f2b_client set sshd addignoreip "$norm" >/dev/null || return 1
+  mapfile -t ign_list < <(f2b_ignore_list 2>/dev/null || true)
+  ign_list+=("$norm")
+  f2b_ignore_write_file "${ign_list[@]}" || return 1
+  f2b_stats_record_event ignore_add "$norm" "${2:-cli}"
+  printf '%s\n' "$norm"
+}
+
+f2b_ignore_del() {
+  local target norm ign_list=() kept=() item
+  target=${1:-}
+  norm=$(f2b_valid_ignore_target "$target") || return 2
+  case $norm in 127.0.0.0/8|127.0.0.1/8|127.0.0.1|::1) return 3 ;; esac
+  f2b_client set sshd delignoreip "$norm" >/dev/null || return 1
+  mapfile -t ign_list < <(f2b_ignore_list 2>/dev/null || true)
+  for item in "${ign_list[@]}"; do
+    [[ $item == "$norm" ]] && continue
+    kept+=("$item")
+  done
+  f2b_ignore_write_file "${kept[@]}" || return 1
+  f2b_stats_record_event ignore_del "$norm" "${2:-cli}"
+  printf '%s\n' "$norm"
+}
+
+f2b_stats_record_event() { # action ip actor
+  local action=$1 ip=$2 actor=${3:-cli} ts tmp
+  ts=$(now)
+  mkdir -p -- "$(dirname "$F2B_STATS")" 2>/dev/null || true
+  [[ -s $F2B_STATS ]] || ( umask 077; echo '{}' >"$F2B_STATS" )
+  tmp=$(mktemp -- "$F2B_STATS.XXXXXX") || return 1
+  if ( umask 077; jq --arg a "$action" --arg ip "$ip" --arg by "$actor" --argjson ts "$ts" '
+    .totals //= {}
+    | (if $a == "ban" then .totals.manual_bans = ((.totals.manual_bans // 0) + 1)
+       elif ($a == "unban" or $a == "unban_all") then .totals.manual_unbans = ((.totals.manual_unbans // 0) + 1)
+       else . end)
+    | .events = (((.events // []) + [{ts: $ts, action: $a, ip: $ip, by: $by}]) | .[-100:])
+    | .updated_at = $ts
+  ' "$F2B_STATS" >"$tmp" ) && mv -fT -- "$tmp" "$F2B_STATS"; then
+    return 0
+  fi
+  rm -f -- "$tmp"
+  return 1
+}
+
+f2b_stats_collect() {
+  command -v fail2ban-client >/dev/null 2>&1 || return 0
+  local status banned counters active_json today cutoff ts tmp first_run=0 msg
+  local -a counts=() _f2b_new=()
+  status=$(f2b_client status sshd 2>/dev/null) || return 0
+  banned=$(f2b_banned_ips 2>/dev/null) || return 0
+  counters=$(awk '/Currently failed:|Total failed:|Currently banned:|Total banned:/ && $NF ~ /^[0-9]+$/ {print $NF}' <<<"$status")
+  mapfile -t counts <<<"$counters"
+  [[ ${#counts[@]} -eq 4 ]] || return 0
+  active_json=$(printf '%s\n' "$banned" | jq -Rn '[inputs | select(length > 0)]')
+  today=$(date +%F)
+  cutoff=$(date -d '-90 days' +%F)
+  ts=$(now)
+  mkdir -p -- "$(dirname "$F2B_STATS")" 2>/dev/null || true
+  if [[ ! -s $F2B_STATS ]]; then
+    first_run=1
+    ( umask 077; echo '{}' >"$F2B_STATS" )
+  elif [[ $(jq -r '.initialized // false' "$F2B_STATS" 2>/dev/null) != true ]]; then
+    first_run=1
+  fi
+  tmp=$(mktemp -- "$F2B_STATS.XXXXXX") || return 1
+  if ! ( umask 077; jq --argjson cf "${counts[0]}" --argjson tf "${counts[1]}" \
+    --argjson cb "${counts[2]}" --argjson tb "${counts[3]}" \
+    --argjson active "$active_json" --arg today "$today" --arg cutoff "$cutoff" \
+    --argjson ts "$ts" --argjson init "$first_run" '
+    if $init == 1 then
+      .initialized = true
+      | .totals = ((.totals // {}) | .bans = ((.bans // 0) + $tb) | .failed = ((.failed // 0) + $tf))
+      | .days[$today] = ((.days[$today] // {}) | .bans = ((.days[$today].bans // 0) + $cb) | .failed = ((.days[$today].failed // 0) + $cf) | .ips //= {})
+      | reduce $active[] as $ip (.;
+          .ips[$ip] = {bans: ((.ips[$ip].bans // 0) + 1), first: (.ips[$ip].first // $ts), last: $ts}
+          | .days[$today].ips[$ip] = ((.days[$today].ips[$ip] // 0) + 1))
+    else
+      (if $tb >= (.last_total_banned // 0) then ($tb - (.last_total_banned // 0)) else $tb end) as $db
+      | (if $tf >= (.last_total_failed // 0) then ($tf - (.last_total_failed // 0)) else $tf end) as $df
+      | ($active - (.active_ips // [])) as $new_ips
+      | .totals.bans = ((.totals.bans // 0) + $db)
+      | .totals.failed = ((.totals.failed // 0) + $df)
+      | .days[$today].bans = ((.days[$today].bans // 0) + $db)
+      | .days[$today].failed = ((.days[$today].failed // 0) + $df)
+      | .days[$today].ips //= {}
+      | reduce $new_ips[] as $ip (.;
+          .ips[$ip] = {bans: ((.ips[$ip].bans // 0) + 1), first: (.ips[$ip].first // $ts), last: $ts}
+          | .days[$today].ips[$ip] = ((.days[$today].ips[$ip] // 0) + 1))
+      | .events = (((.events // []) + [$new_ips[] | {ts: $ts, action: "ban", ip: ., by: "fail2ban"}]) | .[-100:])
+    end
+    | .last_total_banned = $tb | .last_total_failed = $tf
+    | .last_currently_banned = $cb | .last_currently_failed = $cf
+    | .active_ips = $active | .updated_at = $ts
+    | .days |= with_entries(select(.key >= $cutoff))
+    | .ips |= (to_entries | sort_by(-.value.bans) | .[:500] | from_entries)
+  ' "$F2B_STATS" >"$tmp" ) || ! mv -fT -- "$tmp" "$F2B_STATS"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if [[ $first_run == 0 ]] && [[ $(st '.fail2ban.notify // false' 2>/dev/null) == true ]] && bot_enabled; then
+    mapfile -t _f2b_new < <(jq -r --argjson ts "$ts" '.events // [] | map(select(.ts == $ts and .by == "fail2ban" and .action == "ban") | .ip) | .[]' "$F2B_STATS" 2>/dev/null)
+    if (( ${#_f2b_new[@]} > 0 && ${#_f2b_new[@]} <= 5 )); then
+      msg=$(printf '🛡 <b>Fail2ban SSH</b>: заблокирован(ы): %s' "$(printf '<code>%s</code>, ' "${_f2b_new[@]}" | sed 's/, $//')")
+      bot_notify "$msg"
+    elif (( ${#_f2b_new[@]} > 5 )); then
+      msg=$(printf '🛡 <b>Fail2ban SSH</b>: заблокировано новых IP: %s (%s и др.)' "${#_f2b_new[@]}" "$(printf '<code>%s</code>, ' "${_f2b_new[@]:0:5}" | sed 's/, $//')")
+      bot_notify "$msg"
+    fi
+  fi
+}
+
+f2b_stats_summary() { # [1|7|30|all]
+  local period=${1:-7} d1 d7 d30 cut=""
+  if [[ ! -s $F2B_STATS ]]; then
+    echo '{"bans":0,"failed":0,"manual_bans":0,"manual_unbans":0,"unique_ips":0,"top_ips":[],"events":[],"bans_24h":0,"bans_7d":0,"bans_30d":0,"bans_all":0}'
+    return 0
+  fi
+  d1=$(date +%F); d7=$(date -d '-6 days' +%F); d30=$(date -d '-29 days' +%F)
+  case $period in
+    1|24h) cut=$d1 ;;
+    7|7d) cut=$d7 ;;
+    30|30d) cut=$d30 ;;
+    all) cut="" ;;
+    *) cut=$d7 ;;
+  esac
+  jq -c --arg d1 "$d1" --arg d7 "$d7" --arg d30 "$d30" --arg cut "$cut" '
+    (.days // {}) as $days
+    | ([ $days | to_entries[] | select(.key >= $d1) | .value.bans // 0 ] | add // 0) as $b24
+    | ([ $days | to_entries[] | select(.key >= $d7) | .value.bans // 0 ] | add // 0) as $b7
+    | ([ $days | to_entries[] | select(.key >= $d30) | .value.bans // 0 ] | add // 0) as $b30
+    | (.totals.bans // 0) as $ball
+    | (if $cut == "" then
+         {bans: $ball, failed: (.totals.failed // 0),
+          top_ips: ((.ips // {}) | to_entries | sort_by(-.value.bans) | .[:10] | map({ip: .key, bans: .value.bans})),
+          unique_ips: ((.ips // {}) | length)}
+       else
+         ([ $days | to_entries[] | select(.key >= $cut) | .value ]) as $slice
+         | (reduce ($slice[].ips // {}) as $m ({}; reduce ($m | to_entries[]) as $e (.; .[$e.key] = ((.[$e.key] // 0) + $e.value)))) as $ipmap
+         | {bans: ([ $slice[] | .bans // 0 ] | add // 0),
+            failed: ([ $slice[] | .failed // 0 ] | add // 0),
+            top_ips: ($ipmap | to_entries | sort_by(-.value) | .[:10] | map({ip: .key, bans: .value})),
+            unique_ips: ($ipmap | length)}
+       end) as $p
+    | $p + {
+        manual_bans: (.totals.manual_bans // 0),
+        manual_unbans: (.totals.manual_unbans // 0),
+        events: ((.events // []) | .[-8:] | reverse),
+        bans_24h: $b24, bans_7d: $b7, bans_30d: $b30, bans_all: $ball
+      }
+  ' "$F2B_STATS"
+}
+
+cmd_fail2ban() {
+  local sub=${1:-status}; shift || true
+  case $sub in
+    status)
+      command -v fail2ban-client >/dev/null 2>&1 || die "Fail2ban не установлен. Установить: autoxray setup-fail2ban"
+      local status banned sum b24 b7 b30 ball
+      status=$(f2b_client status sshd 2>/dev/null) || die "Jail sshd недоступен."
+      banned=$(f2b_banned_ips 2>/dev/null || true)
+      f2b_stats_collect || true
+      sum=$(f2b_stats_summary 7)
+      read -r b24 b7 b30 ball < <(jq -r '[.bans_24h, .bans_7d, .bans_30d, .bans_all] | @tsv' <<<"$sum")
+      section "🛡 Fail2ban SSH"
+      awk '/Currently failed:|Total failed:|Currently banned:|Total banned:/ {gsub(/^[|`-]+/, "", $0); print "  " $0}' <<<"$status"
+      echo -e "  За 24ч / 7д / 30д / всего: ${BOLD}$b24 / $b7 / $b30 / $ball${NC}"
+      echo -e "  Уведомления о банах: $([[ $(st '.fail2ban.notify // false' 2>/dev/null) == true ]] && echo "${GRN}вкл${NC}" || echo "${DIM}выкл${NC}")"
+      if [[ -n $banned ]]; then
+        echo -e "\n ${BOLD}Активные баны:${NC}"
+        while IFS= read -r ip; do [[ -n $ip ]] && echo "  • $ip"; done <<<"$banned"
+      else
+        echo -e "\n  ${DIM}Нет активных банов.${NC}"
+      fi ;;
+    stats)
+      local p=${1:-7} sum
+      case $p in 24h|1) p=1 ;; 7d|7) p=7 ;; 30d|30) p=30 ;; all) p=all ;; *) die "fail2ban stats [24h|7d|30d|all]" ;; esac
+      f2b_stats_collect || true
+      sum=$(f2b_stats_summary "$p")
+      section "📊 Статистика Fail2ban ($p)"
+      jq -r '"  Банов за период: \(.bans) (уникальных IP: \(.unique_ips))\n  Ошибок за период: \(.failed)\n  За 24ч / 7д / 30д / всего: \(.bans_24h) / \(.bans_7d) / \(.bans_30d) / \(.bans_all)\n  Ручных банов / разбанов: \(.manual_bans) / \(.manual_unbans)"' <<<"$sum"
+      if jq -e '(.top_ips | length) > 0' <<<"$sum" >/dev/null; then
+        echo -e "\n ${BOLD}Топ IP:${NC}"
+        jq -r '.top_ips[] | "  • \(.ip) — \(.bans)"' <<<"$sum"
+      fi
+      if jq -e '(.events | length) > 0' <<<"$sum" >/dev/null; then
+        echo -e "\n ${BOLD}Последние события:${NC}"
+        jq -r '.events[] | "  • \(.ts | todateiso8601)  \(.action)  \(.ip) (\(.by))"' <<<"$sum"
+      fi ;;
+    ban)
+      need_root
+      local ip=${1:-} norm
+      norm=$(f2b_valid_ignore_target "$ip") && [[ $norm != */* ]] || die "Укажите один IPv4 или IPv6: autoxray fail2ban ban <IP>"
+      f2b_client set sshd banip "$norm" >/dev/null || die "Не удалось заблокировать $norm."
+      f2b_stats_record_event ban "$norm" cli
+      ok "✅ $norm заблокирован в jail sshd." ;;
+    unban)
+      need_root
+      local ip=${1:-} norm
+      if [[ $ip == --all ]]; then
+        f2b_client unban --all >/dev/null || die "Не удалось разблокировать все IP."
+        f2b_stats_record_event unban_all all cli
+        ok "✅ Все IP разблокированы в jail sshd."
+      else
+        norm=$(f2b_valid_ignore_target "$ip") && [[ $norm != */* ]] || die "Укажите IP или --all: autoxray fail2ban unban <IP|--all>"
+        f2b_client set sshd unbanip "$norm" >/dev/null || die "Не удалось разблокировать $norm."
+        f2b_stats_record_event unban "$norm" cli
+        ok "✅ $norm разблокирован в jail sshd."
+      fi ;;
+    ignore)
+      local act=${1:-list} target=${2:-} norm rc=0
+      case $act in
+        list)
+          section "✅ Белый список Fail2ban (ignoreip)"
+          f2b_ignore_list || die "Не удалось получить список ignoreip." ;;
+        add)
+          need_root
+          norm=$(f2b_ignore_add "$target" cli) || rc=$?
+          [[ $rc -eq 0 ]] || { [[ $rc -eq 2 ]] && die "Укажите корректный IP или CIDR." || die "Не удалось добавить $target в белый список."; }
+          ok "✅ $norm добавлен в белый список Fail2ban." ;;
+        del)
+          need_root
+          norm=$(f2b_ignore_del "$target" cli) || rc=$?
+          case $rc in
+            0) ok "✅ $norm удалён из белого списка Fail2ban." ;;
+            2) die "Укажите корректный IP или CIDR." ;;
+            3) die "Локальный адрес ($target) нельзя удалить из белого списка." ;;
+            *) die "Не удалось удалить $target из белого списка." ;;
+          esac ;;
+        *) die "fail2ban ignore list|add <IP|CIDR>|del <IP|CIDR>" ;;
+      esac ;;
+    notify)
+      need_root; need_state
+      case ${1:-} in
+        on) st_edit '.fail2ban.notify = true'; ok "✅ Уведомления Fail2ban в Telegram включены." ;;
+        off) st_edit '.fail2ban.notify = false'; ok "✅ Уведомления Fail2ban в Telegram выключены." ;;
+        *) die "fail2ban notify on|off" ;;
+      esac ;;
+    reload)
+      need_root
+      f2b_reload_sshd >/dev/null || die "Не удалось перезагрузить jail sshd."
+      ok "✅ Jail sshd перезагружен." ;;
+    *) die "fail2ban: status | stats [24h|7d|30d|all] | ban <IP> | unban <IP|--all> | ignore list|add|del | notify on|off | reload" ;;
+  esac
+}
+
 # ------------------------------------------------------- отчёты о посещениях
 
 REPORT_DATA="$AX_ETC/reports"                                  # суточные агрегаты по пользователям (закрыто, 700)
@@ -2253,20 +2551,64 @@ report_users() { jq -r '.users[] | select(.enabled and (.report == true)) | .nam
 
 # Из access.log: «email дата час src хост порт выход число первое_время последнее_время».
 # Хосты и адреса чистятся от всего, кроме допустимых символов: имя назначения задаёт клиент, в отчёт оно попадать должно безопасным.
+# Аргументы: [filter=1|0] [extra_csv] [emit_filtered=0|1]. Функция автономна (используется отдельно в тестах).
 report_parse() {
-  awk '/ accepted / && / email: / {
+  local flt=${1:-1} extra=${2:-} emit_flt=${3:-0}
+  awk -v flt="$flt" -v extra="$extra" -v emit_flt="$emit_flt" '
+  function add_dom(list,    a, n, i) {
+    n = split(list, a, ",")
+    for (i = 1; i <= n; i++) if (a[i] != "") ndom[tolower(a[i])] = 1
+  }
+  function add_ip(list,    a, n, i) {
+    n = split(list, a, ",")
+    for (i = 1; i <= n; i++) if (a[i] != "") nip[tolower(a[i])] = 1
+  }
+  function is_noise_host(h,    d, p) {
+    if (h in nip || h in ndom) return 1
+    for (d in ndom) {
+      p = length(h) - length(d)
+      if (p > 1 && substr(h, p, 1) == "." && substr(h, p + 1) == d) return 1
+    }
+    return 0
+  }
+  BEGIN {
+    nport["53"] = 1; nport["853"] = 1; nport["5353"] = 1; nport["123"] = 1
+    add_ip("1.1.1.1,1.0.0.1,1.1.1.2,1.0.0.2,1.1.1.3,1.0.0.3,8.8.8.8,8.8.4.4,9.9.9.9,149.112.112.112,77.88.8.8,77.88.8.1,94.140.14.14,94.140.15.15,208.67.222.222,208.67.220.220,185.222.222.222,2606:4700:4700::1111,2606:4700:4700::1001,2001:4860:4860::8888,2001:4860:4860::8844,2620:fe::fe,2620:fe::9,2a02:6b8::feed:0ff,2a10:50c0::ad1:ff,2a10:50c0::ad2:ff")
+    add_dom("dns.google,dns.google.com,dns64.dns.google,cloudflare-dns.com,one.one.one.one,dns.quad9.net,dns9.quad9.net,dns10.quad9.net,dns11.quad9.net,dns.adguard.com,dns.adguard-dns.com,dns-unfiltered.adguard.com,dns-family.adguard.com,dns.nextdns.io,doh.opendns.com,doh.cleanbrowsing.org,doh.mullvad.net,dns.mullvad.net,dns.yandex.ru,common.dot.dns.yandex.net,dns.comss.one,dns.alidns.com,doh.pub,dns.sb,doh.dns.sb,dns.controld.com,freedns.controld.com,doh.applied-privacy.net,connectivitycheck.gstatic.com,connectivitycheck.android.com,clients3.google.com,clients1.google.com,captive.apple.com,www.msftconnecttest.com,www.msftncsi.com,dns.msftncsi.com,detectportal.firefox.com,nmcheck.gnome.org,networkcheck.kde.org,network-test.debian.org,time.apple.com,time.windows.com,time.google.com,time.cloudflare.com,pool.ntp.org,ntp.org")
+    if (extra != "") { add_ip(extra); add_dom(extra) }
+  }
+  / accepted / && / email: / {
     date = $1; time = $2; hour = substr(time, 1, 2); src = ""; dest = ""
     for (i = 1; i <= NF; i++) { if ($i == "from") src = $(i + 1); if ($i == "accepted") dest = $(i + 1) }
     email = $NF; if (src == "" || dest == "" || email == "") next
-    sub(/^(tcp|udp):/, "", src); sub(/:[0-9]+$/, "", src); gsub(/[^A-Za-z0-9.:_-]/, "", src)
-    sub(/^(tcp|udp):/, "", dest); port = dest; sub(/^.*:/, "", port); host = dest; sub(/:[0-9]+$/, "", host)
+    sub(/^(tcp|udp):/, "", src)
+    if (src ~ /^\[.*\]:[0-9]+$/) { sub(/^\[/, "", src); sub(/\]:[0-9]+$/, "", src) }
+    else if (src ~ /^[^:]+:[0-9]+$/) { sub(/:[0-9]+$/, "", src) }
+    gsub(/[^A-Za-z0-9.:_-]/, "", src)
+    sub(/^(tcp|udp):/, "", dest)
+    if (dest ~ /^\[.*\]:[0-9]+$/) {
+      port = dest; sub(/^.*\]:/, "", port)
+      host = dest; sub(/^\[/, "", host); sub(/\]:[0-9]+$/, "", host)
+    } else if (dest ~ /^[^:]+:[0-9]+$/) {
+      port = dest; sub(/^.*:/, "", port)
+      host = dest; sub(/:[0-9]+$/, "", host)
+    } else {
+      host = dest; port = ""
+    }
     host = tolower(host); gsub(/[^a-z0-9.:_-]/, "", host); gsub(/[^0-9]/, "", port)
     if (host == "" || src == "") next
+    if (flt == 1 && ((port != "" && (port in nport)) || is_noise_host(host))) {
+      fcnt[email "\t" date]++
+      next
+    }
     out = "direct"
-    if (match($0, /\[[^\]]+\]/)) { br = substr($0, RSTART + 1, RLENGTH - 2); n = split(br, a, " "); out = a[n]; gsub(/[^a-z0-9_-]/, "", out) }
+    if (match($0, /\[[^]]*(>>|->)[^]]*\]/)) { br = substr($0, RSTART + 1, RLENGTH - 2); n = split(br, a, " "); out = a[n]; gsub(/[^a-z0-9_-]/, "", out) }
     key = email "\t" date "\t" hour "\t" src "\t" host "\t" port "\t" out
     cnt[key]++; if (!(key in t0) || time < t0[key]) t0[key] = time; if (time > t1[key]) t1[key] = time
-  } END { for (k in cnt) print k "\t" cnt[k] "\t" t0[k] "\t" t1[k] }'
+  } END {
+    for (k in cnt) print k "\t" cnt[k] "\t" t0[k] "\t" t1[k]
+    if (emit_flt == 1) for (k in fcnt) print k "\t-1\t\t\t\t\t" fcnt[k] "\t\t"
+  }'
 }
 
 REPORT_MERGE_JQ='
@@ -2274,21 +2616,28 @@ REPORT_MERGE_JQ='
   | $old[0]
   | (.date //= ($rows[0][1] | gsub("/"; "-"))) | (.hours //= [range(24) | 0])
   | reduce $rows[] as $r (.;
-      ($r[7] | tonumber) as $c | $r[3] as $src | $r[4] as $host
-      | .total += $c | .hours[($r[2] | tonumber)] += $c
-      | (if $r[6] == "block" then .blocked += $c else . end)
-      | .hosts[$host] += $c | .ports[$r[5]] += $c | .out[$r[6]] += $c
-      | .src[$src].n += $c
-      | .src[$src].first = ([(.src[$src].first // $r[8]), $r[8]] | min)
-      | .src[$src].last = ([(.src[$src].last // $r[9]), $r[9]] | max)
-      | .src[$src].hosts[$host] += $c)
+      ($r[7] | tonumber) as $c
+      | if $r[2] == "-1" then .filtered += $c
+        else
+          $r[3] as $src | $r[4] as $host
+          | .total += $c | .hours[($r[2] | tonumber)] += $c
+          | (if ($r[6] == "block" or $r[6] == "block-bt") then .blocked += $c else . end)
+          | .hosts[$host] += $c | .ports[$r[5]] += $c | .out[$r[6]] += $c
+          | .src[$src].n += $c
+          | .src[$src].first = ([(.src[$src].first // $r[8]), $r[8]] | min)
+          | .src[$src].last = ([(.src[$src].last // $r[9]), $r[9]] | max)
+          | .src[$src].hosts[$host] += $c
+        end)
   | (if (.hosts | length) > 4000 then .hosts |= (to_entries | sort_by(-.value) | .[:3000] | from_entries) else . end)
   | .src |= with_entries(.value.hosts |= (if length > 300 then (to_entries | sort_by(-.value) | .[:200] | from_entries) else . end))'
+
+report_noise_enabled() { [[ $(st '.reports.filter_noise // true') == true ]] && echo 1 || echo 0; }
+report_noise_extra() { jq -r '(.reports.noise_exclude // []) | join(",")' "$STATE"; }
 
 # report_ingest <файл журнала> — добавляет разобранные записи в суточные файлы пользователей с включённым отчётом
 report_ingest() {
   local rows u d f
-  rows=$(report_parse <"$1"); [[ -n $rows ]] || return 0
+  rows=$(report_parse "$(report_noise_enabled)" "$(report_noise_extra)" 1 <"$1"); [[ -n $rows ]] || return 0
   while read -r u; do
     [[ -n $u ]] || continue
     mkdir -p "$REPORT_DATA/$u"; chmod 700 "$REPORT_DATA" "$REPORT_DATA/$u"
@@ -2409,13 +2758,14 @@ def pct($v; $t): if $t > 0 then ((($v * 1000 / $t) | round) / 10) else 0 end;
 def rows($list; $total; f): if ($list | length) == 0 then "<div class=\"empty\">Нет данных</div>"
   else $list[0].value as $max
     | ($list | map("<div class=\"row\"><div class=\"name\">\(.key | f)</div><div class=\"val\">\(.value) · \(pct(.value; $total))%</div><div class=\"track\"><i style=\"width:\(.value * 100 / $max)%\"></i></div></div>") | join("")) end;
-def col: ({"direct": "var(--accent)", "warp": "var(--accent2)", "block": "var(--bad)"})[.] // "var(--warn)";
-def oname: ({"direct": "напрямую с сервера", "warp": "через WARP", "block": "заблокировано"})[.] // (. | esc);
+def col: ({"direct": "var(--accent)", "ax-policy-direct": "var(--accent)", "warp": "var(--accent2)", "block": "var(--bad)", "block-bt": "var(--bad)"})[.] // "var(--warn)";
+def oname: ({"direct": "напрямую с сервера", "ax-policy-direct": "напрямую (правило)", "warp": "через WARP", "block": "заблокировано", "block-bt": "заблокировано (BitTorrent)"})[.] // (. | esc);
 
 sort_by(.date) as $ALL
 | ($ALL | .[-7:]) as $D
 | ($D | map(.total // 0) | add // 0) as $total
 | ($D | map(.blocked // 0) | add // 0) as $blocked
+| ($D | map(.filtered // 0) | add // 0) as $filtered
 | ($D | sum("hosts")) as $hosts | ($D | sum("ports")) as $ports | ($D | sum("out")) as $out
 | ($D | reduce .[] as $d ([range(24) | 0]; reduce range(24) as $h (.; .[$h] += (($d.hours // [])[$h] // 0)))) as $hours
 | ($D | reduce .[] as $d ({}; reduce (($d.src // {}) | to_entries[]) as $e (.;
@@ -2441,7 +2791,7 @@ sort_by(.date) as $ALL
     days: ($ALL | map("<i data-d=\"\(.date)\" title=\"\(.date): \(.total // 0)\" style=\"height:\([3, ((.total // 0) * 100 / $dm)] | max)%\"></i>") | join("")),
     rank: ($ALL | sort_by(-(.total // 0)) | map("<tr class=\"dayrow\" data-d=\"\(.date)\"><td>\(.date)</td><td>\(.total // 0)</td><td>\((.hosts // {}) | length)</td><td>\((.src // {}) | length)</td></tr>") | join("")
            | if . == "" then "<tr><td colspan=\"4\" class=\"empty\">Данных пока нет: отчёт наполняется по мере использования</td></tr>" else . end),
-    text: ("📈 <b>" + ($user | esc) + "</b>, последние дни: \($D | length)\nПодключений: \($total), адресов: \($hosts | length), IP клиента: \($src | length)\n\n🌐 Куда ходил:\n"
+    text: ("📈 <b>" + ($user | esc) + "</b>, последние дни: \($D | length)\nПодключений: \($total), адресов: \($hosts | length), IP клиента: \($src | length)" + (if $filtered > 0 then ", скрыто служебных: \($filtered)" else "" end) + "\n\n🌐 Куда ходил:\n"
            + (topn($hosts; 10) | map("• " + (.key | esc) + " — \(.value)" + (infotxt($info[.key]) | if . != "" then "\n   <i>" + esc + "</i>" else "" end)) | join("\n"))
            + "\n\n📱 С каких IP:\n"
            + ($src | to_entries | sort_by(-.value.n) | .[:5] | map("• " + (.key | esc) + " — \(.value.n)" + (infotxt($info[.key]) | if . != "" then "\n   <i>" + esc + "</i>" else "" end)) | join("\n")))
@@ -2554,7 +2904,24 @@ cmd_report() {
       report_remove "$u" purge; ok "✅ Все данные отчёта '$u' удалены." ;;
     keep) need_root; [[ ${1:-} =~ ^[0-9]+$ && $1 -ge 1 ]] || die "report keep <дней>"
       st_edit --argjson d "$1" '.reports.keep_days = $d'; report_prune; ok "✅ Отчёты хранятся $1 дн." ;;
-    *) die "report: list | build [имя] | summary <имя> | url [имя] | purge <имя> | keep <дней> | icons on|off" ;;
+    noise) case ${1:-status} in
+             status) [[ $(report_noise_enabled) == 1 ]] && echo "Фильтрация шума (DNS/DoH/NTP/проверки сети): включена" || echo "Фильтрация шума: выключена" ;;
+             on) need_root; st_edit '.reports.filter_noise = true'; ok "✅ Фильтрация служебного трафика в отчётах включена." ;;
+             off) need_root; st_edit '.reports.filter_noise = false'; ok "✅ Фильтрация служебного трафика в отчётах выключена." ;;
+             *) die "report noise on|off|status" ;;
+           esac ;;
+    exclude)
+      local act=${1:-list} val=${2:-}
+      val=$(tr '[:upper:]' '[:lower:]' <<<"$val" | tr -cd 'a-z0-9.:_-')
+      case $act in
+        list) jq -r '(.reports.noise_exclude // [])[]' "$STATE" ;;
+        add) need_root; [[ -n $val ]] || die "report exclude add <домен|IP>"
+          st_edit --arg v "$val" '.reports.noise_exclude = (((.reports.noise_exclude // []) + [$v]) | unique)'; ok "✅ Добавлено в исключения отчётов: $val" ;;
+        del) need_root; [[ -n $val ]] || die "report exclude del <домен|IP>"
+          st_edit --arg v "$val" '.reports.noise_exclude = ((.reports.noise_exclude // []) - [$v])'; ok "✅ Удалено из исключений отчётов: $val" ;;
+        *) die "report exclude list|add <домен|IP>|del <домен|IP>" ;;
+      esac ;;
+    *) die "report: list | build [имя] | summary <имя> | url [имя] | purge <имя> | keep <дней> | icons on|off | noise on|off|status | exclude list|add|del" ;;
   esac
 }
 
@@ -2677,6 +3044,7 @@ cmd_collect() {
   # конфиг пересобирается всегда: так закрывается и доступ по истёкшему сроку (сравнение «до/после» его не замечало).
   # Xray перезапускается, только если конфиг действительно изменился.
   apply_xray
+  f2b_stats_collect || true
   devices_collect | devices_notify
   render_subs
   bot_status_changes
@@ -4708,8 +5076,8 @@ cmd_doctor() {
   core_mptcp_note
   local lsz; lsz=$(stat -c %s "$ACCESS_LOG" 2>/dev/null || echo 0)
   if [[ $lsz -gt 5242880 ]]; then warn_ "лог доступа $(hbytes "$lsz")" "должен очищаться раз в минуту: проверьте cron (/etc/cron.d/autoxray), autoxray ipwatch"
-  elif [[ $lsz -gt 0 ]] && ! jq -e 'any(.users[]; .enabled and ((.ip_limit // 0) > 0))' "$STATE" >/dev/null 2>&1; then
-    warn_ "в логе доступа есть записи, хотя лимиты IP не заданы" "autoxray ipwatch очистит его"
+  elif [[ $lsz -gt 0 ]] && ! jq -e --argjson now "$(now)" '(.debug.until // 0) > $now or (.torrent.alert == true) or any(.users[]; .enabled and (((.ip_limit // 0) > 0) or (.report == true)))' "$STATE" >/dev/null 2>&1; then
+    warn_ "в логе доступа есть записи, хотя лимиты IP, отчёты и отладка выключены" "autoxray ipwatch очистит его"
   else pass_ "лог доступа в порядке ($(hbytes "$lsz"))"; fi
   local geo=${XRAY_LOCATION_ASSET:-/usr/local/share/xray}/geosite.dat
   if [[ -f $geo ]]; then
@@ -4724,18 +5092,30 @@ cmd_doctor() {
     (cmd_warp check >/dev/null 2>&1) && pass_ "WARP отвечает (warp=on)" || fail_ "WARP не отвечает" "autoxray warp check; autoxray warp register"
   fi
 
+  if command -v fail2ban-client >/dev/null 2>&1 || [[ -f /etc/fail2ban/jail.d/90-autoxray-sshd.local ]]; then
+    if systemctl is-active --quiet fail2ban 2>/dev/null && f2b_client status sshd >/dev/null 2>&1; then
+      pass_ "Fail2ban (jail sshd) активен"
+    else
+      warn_ "Fail2ban настроен, но jail sshd не активен" "systemctl status fail2ban; autoxray setup-fail2ban"
+    fi
+  fi
+  if jq -e '(.server_policy // {}) | length > 0' "$STATE" >/dev/null 2>&1; then
+    if rules_python_available; then pass_ "правила Xray: Python 3 доступен"
+    else warn_ "для серверных правил Xray нужен Python 3" "apt-get install python3"; fi
+  fi
+
   echo -e "\n ${BOLD}autoXRAY${NC}"
   local latest; latest=$(latest_ax)
   if [[ -n $latest ]]; then
     if ver_gt "$latest" "$AX_VERSION"; then
-      warn_ "автоxray не última версия ($AX_VERSION, есть $latest)" "autoxray self-update"
-    else pass_ "автоxray $AX_VERSION — последняя версия"; fi
-  else warn_ "не удалось проверить версию автоxray" "GitHub API недоступен"; fi
-  [[ -f $STATE ]] && pass_ "state.json существует" || fail_ "state.json не найден" "автоxray не инициализирован"
+      warn_ "autoXRAY не последняя версия ($AX_VERSION, есть $latest)" "autoxray self-update"
+    else pass_ "autoXRAY $AX_VERSION — последняя версия"; fi
+  else warn_ "не удалось проверить версию autoXRAY" "GitHub API недоступен"; fi
+  [[ -f $STATE ]] && pass_ "state.json существует" || fail_ "state.json не найден" "autoXRAY не инициализирован"
   if [[ -f $STATE ]]; then
     jq empty "$STATE" >/dev/null 2>&1 && pass_ "state.json валидный JSON" || fail_ "state.json повреждён" "восстановите из бэкапа"
   fi
-  [[ -f /etc/cron.d/autoxray ]] && pass_ "cron автоxray настроен" || warn_ "cron автоxray не найден" "autoxray setup-cron"
+  [[ -f /etc/cron.d/autoxray ]] && pass_ "cron autoXRAY настроен" || warn_ "cron autoXRAY не найден" "autoxray setup-cron"
   [[ -f $TRAFFIC ]] && pass_ "traffic.json существует" || warn_ "traffic.json не найден" "будет создан при первом collect"
 
   echo -e "\n ${BOLD}Сеть (внешняя)${NC}"
@@ -4998,7 +5378,7 @@ bot_f2b_unavailable() {
 }
 
 bot_f2b_report() { # chat page [message_id]
-  local chat=$1 page=$2 mid=${3:-} status counters banned start stop ip msg kb
+  local chat=$1 page=$2 mid=${3:-} status counters banned start stop ip msg kb sum b24 b7 b30
   local -a ips=() counts=()
   bot_f2b_admin "$chat" || return 0
   [[ $page =~ ^[0-9]{1,5}$ ]] || return 0
@@ -5015,6 +5395,11 @@ bot_f2b_report() { # chat page [message_id]
   elif (( page * 10 >= ${#ips[@]} )); then page=$(( (${#ips[@]} - 1) / 10 )); fi
   start=$((page * 10)); stop=$((start + 10))
   msg=$(printf '🛡 <b>Fail2ban SSH</b>\n\nОшибок сейчас / всего: %s / %s\nБанов сейчас / всего: %s / %s' "${counts[@]}")
+  if [[ -s $F2B_STATS ]]; then
+    sum=$(f2b_stats_summary 7)
+    read -r b24 b7 b30 < <(jq -r '[.bans_24h, .bans_7d, .bans_30d] | @tsv' <<<"$sum")
+    msg+=$'\n'"За 24ч / 7д / 30д: $b24 / $b7 / $b30"
+  fi
   if (( ${#ips[@]} == 0 )); then
     msg+=$'\n\nНет заблокированных отдельных IP.'
   else
@@ -5026,8 +5411,95 @@ bot_f2b_report() { # chat page [message_id]
     | [(if $page > 0 then {text:"⬅️ Назад",callback_data:("f2b:p:" + ($page-1|tostring))} else empty end),
        (if $next == 1 then {text:"Далее ➡️",callback_data:("f2b:p:" + ($page+1|tostring))} else empty end)] as $nav
     | {inline_keyboard: ($rows + (if ($nav|length) > 0 then [$nav] else [] end)
-      + [[{text:"🔄 Обновить",callback_data:("f2b:p:" + ($page|tostring))},{text:"🏠 Меню",callback_data:"status"}]])}' \
+      + [[{text:"📊 Статистика",callback_data:"f2b:stats:7"},{text:"✅ Белый список",callback_data:"f2b:ign"},{text:"⚙️ Управление",callback_data:"f2b:mgr"}],
+         [{text:"🔄 Обновить",callback_data:("f2b:p:" + ($page|tostring))},{text:"🏠 Меню",callback_data:"menu"}]])}' \
     --args "${ips[@]:start:10}") || return 1
+  if [[ -n $mid ]]; then tg_edit "$chat" "$mid" "$msg" "$kb"; else tg_send "$chat" "$msg" "$kb"; fi
+}
+
+bot_f2b_stats() { # chat period [message_id]
+  local chat=$1 period=${2:-7} mid=${3:-} sum label msg kb age=999999 upd
+  bot_f2b_admin "$chat" || return 0
+  case $period in 1|7|30|all) ;; *) period=7 ;; esac
+  if [[ -s $F2B_STATS ]]; then
+    upd=$(jq -r '.updated_at // 0' "$F2B_STATS" 2>/dev/null || echo 0)
+    age=$(( $(now) - upd ))
+  fi
+  [[ $age -gt 300 ]] && { f2b_stats_collect || true; }
+  sum=$(f2b_stats_summary "$period")
+  case $period in 1) label="24 часа" ;; 7) label="7 дней" ;; 30) label="30 дней" ;; all) label="всё время" ;; esac
+  msg=$(jq -r --arg lbl "$label" --slurpfile info <( [[ -s $IPINFO ]] && cat "$IPINFO" || echo '{}' ) '
+    "📊 <b>Статистика Fail2ban · " + $lbl + "</b>\n\n"
+    + "Банов за период: <b>\(.bans)</b> (уникальных IP: \(.unique_ips))\n"
+    + "Ошибок входа: \(.failed)\n"
+    + "За 24ч / 7д / 30д / всего: \(.bans_24h) / \(.bans_7d) / \(.bans_30d) / \(.bans_all)\n"
+    + "Ручных банов / разбанов: \(.manual_bans) / \(.manual_unbans)"
+    + (if (.top_ips | length) > 0 then
+         "\n\n<b>Топ IP:</b>\n" + (.top_ips | map(
+           . as $x | ($info[0][$x.ip] // {}) as $i
+           | "• <code>\($x.ip)</code> — \($x.bans)"
+             + (if ($i.cc // "") != "" then " (\($i.cc)\(if ($i.as // "") != "" then " · " + $i.as else "" end))" else "" end)
+         ) | join("\n"))
+       else "\n\nНет данных по IP за этот период." end)
+    + (if (.events | length) > 0 then
+         "\n\n<b>Последние события:</b>\n" + (.events[:5] | map(
+           "• " + (.action) + " <code>" + .ip + "</code> (" + .by + ")"
+         ) | join("\n"))
+       else "" end)
+  ' <<<"$sum")
+  kb=$(jq -nc --arg p "$period" '{inline_keyboard:[
+    [{text:(if $p=="1" then "• 24ч •" else "24ч" end),callback_data:"f2b:stats:1"},
+     {text:(if $p=="7" then "• 7д •" else "7д" end),callback_data:"f2b:stats:7"},
+     {text:(if $p=="30" then "• 30д •" else "30д" end),callback_data:"f2b:stats:30"},
+     {text:(if $p=="all" then "• Всё •" else "Всё" end),callback_data:"f2b:stats:all"}],
+    [{text:"🔄 Обновить",callback_data:("f2b:stats:" + $p)},{text:"⬅️ К банам",callback_data:"f2b:p:0"}]
+  ]}')
+  if [[ -n $mid ]]; then tg_edit "$chat" "$mid" "$msg" "$kb"; else tg_send "$chat" "$msg" "$kb"; fi
+}
+
+bot_f2b_ignore_view() { # chat [message_id]
+  local chat=$1 mid=${2:-} msg kb item
+  local -a items=() removable=()
+  bot_f2b_admin "$chat" || return 0
+  if ! mapfile -t items < <(f2b_ignore_list); then
+    bot_f2b_unavailable "$chat"
+    return
+  fi
+  msg="✅ <b>Белый список Fail2ban (ignoreip)</b>"
+  if (( ${#items[@]} == 0 )); then
+    msg+=$'\n\nСписок пуст.'
+  else
+    msg+=$'\n'
+    for item in "${items[@]}"; do
+      msg+=$'\n'"• <code>$item</code>"
+      case $item in 127.0.0.0/8|127.0.0.1/8|127.0.0.1|::1) ;; *) removable+=("$item") ;; esac
+    done
+  fi
+  msg+=$'\n\nДобавить адрес или подсеть: <code>/f2b ignore add IP|CIDR</code>'
+  kb=$(jq -nc '
+    [$ARGS.positional[] | [{text:("🗑 " + .),callback_data:("f2b:askigndel:" + .)}]] as $rows
+    | {inline_keyboard: ($rows + [[{text:"🔄 Обновить",callback_data:"f2b:ign"},{text:"⬅️ К банам",callback_data:"f2b:p:0"}]])}
+  ' --args "${removable[@]}") || return 1
+  if [[ -n $mid ]]; then tg_edit "$chat" "$mid" "$msg" "$kb"; else tg_send "$chat" "$msg" "$kb"; fi
+}
+
+bot_f2b_manage() { # chat [message_id]
+  local chat=$1 mid=${2:-} ntf msg kb btn_txt btn_cb
+  bot_f2b_admin "$chat" || return 0
+  ntf=$(st '.fail2ban.notify // false' 2>/dev/null)
+  if [[ $ntf == true ]]; then
+    msg=$'⚙️ <b>Управление Fail2ban SSH</b>\n\n🔔 Уведомления о новых банах: <b>включены</b>'
+    btn_txt="🔕 Выключить уведомления"; btn_cb="f2b:ntf:off"
+  else
+    msg=$'⚙️ <b>Управление Fail2ban SSH</b>\n\n🔕 Уведомления о новых банах: <b>выключены</b>'
+    btn_txt="🔔 Включить уведомления"; btn_cb="f2b:ntf:on"
+  fi
+  msg+=$'\n\nКоманды:\n• <code>/ban IP</code> — заблокировать IP\n• <code>/unban IP</code> — разблокировать IP\n• <code>/f2b ignore add IP|CIDR</code> — в белый список'
+  kb=$(jq -nc --arg bt "$btn_txt" --arg bc "$btn_cb" '{inline_keyboard:[
+    [{text:$bt,callback_data:$bc}],
+    [{text:"🔓 Разбанить всех",callback_data:"f2b:askall"},{text:"🔄 Перезагрузить jail",callback_data:"f2b:askrel"}],
+    [{text:"⬅️ К банам",callback_data:"f2b:p:0"},{text:"🏠 Меню",callback_data:"menu"}]
+  ]}')
   if [[ -n $mid ]]; then tg_edit "$chat" "$mid" "$msg" "$kb"; else tg_send "$chat" "$msg" "$kb"; fi
 }
 
@@ -5067,14 +5539,113 @@ bot_f2b_confirm() { # chat IP
   tg_send "$chat" "🔓 Разблокировать <code>$ip</code> в Fail2ban SSH?" "$(bot_confirm_kb "f2b:do:$nonce" "f2b:cancel:$nonce")"
 }
 
-bot_f2b_finish() { # chat nonce do|cancel
-  local chat=$1 nonce=$2 action=$3 ip banned changed result message unban_ok=0 F2B_CLIENT_TIMEOUT=20s
+bot_f2b_confirm_action() { # chat kind target prompt_html
+  local chat=$1 kind=$2 target=$3 prompt=$4 nonce
   bot_f2b_admin "$chat" || return 0
-  if [[ ! $nonce =~ ^[0-9a-f]{32}$ ]] || ! ip=$(locked bot_f2b_take_confirmation "$chat" "$nonce"); then
+  if ! nonce=$(openssl rand -hex 16) || ! locked bot_f2b_save_confirmation "$chat" "$nonce" "$kind:$target"; then
+    tg_send "$chat" '⚠️ Не удалось подготовить подтверждение. Повторите команду.'
+    return
+  fi
+  tg_send "$chat" "$prompt" "$(bot_confirm_kb "f2b:do:$nonce" "f2b:cancel:$nonce")"
+}
+
+bot_f2b_confirm_ban() { # chat IP
+  local chat=$1 ip=${2:-} banned F2B_CLIENT_TIMEOUT=20s
+  bot_f2b_admin "$chat" || return 0
+  if [[ ! $ip =~ ^[0-9A-Fa-f:.]{1,45}$ ]] || ! ip=$(f2b_normalize_ips <<<"$ip") || [[ -z $ip ]]; then
+    tg_send "$chat" 'Укажите один IPv4 или IPv6, например <code>/ban 203.0.113.5</code>.'
+    return
+  fi
+  if ! banned=$(f2b_is_banned "$ip" 2>/dev/null); then bot_f2b_unavailable "$chat"; return; fi
+  if [[ $banned == 1 ]]; then
+    tg_send "$chat" "ℹ️ <code>$ip</code> уже заблокирован в jail sshd."
+    return
+  fi
+  bot_f2b_confirm_action "$chat" ban "$ip" "🔒 Заблокировать <code>$ip</code> в Fail2ban SSH?"
+}
+
+bot_f2b_confirm_ignore() { # chat add|del target
+  local chat=$1 act=$2 raw=${3:-} norm
+  bot_f2b_admin "$chat" || return 0
+  if ! norm=$(f2b_valid_ignore_target "$raw"); then
+    tg_send "$chat" 'Укажите корректный IP или подсеть CIDR, например <code>/f2b ignore add 203.0.113.0/24</code>.'
+    return
+  fi
+  if [[ $act == del ]]; then
+    case $norm in 127.0.0.0/8|127.0.0.1/8|127.0.0.1|::1)
+      tg_send "$chat" "ℹ️ Локальный адрес <code>$norm</code> нельзя удалить из белого списка."
+      return ;;
+    esac
+    bot_f2b_confirm_action "$chat" ign_del "$norm" "🗑 Удалить <code>$norm</code> из белого списка Fail2ban?"
+  else
+    bot_f2b_confirm_action "$chat" ign_add "$norm" "✅ Добавить <code>$norm</code> в белый список Fail2ban?"
+  fi
+}
+
+bot_f2b_finish() { # chat nonce do|cancel
+  local chat=$1 nonce=$2 action=$3 payload kind target ip banned changed result message unban_ok=0 rc=0 F2B_CLIENT_TIMEOUT=20s
+  bot_f2b_admin "$chat" || return 0
+  if [[ ! $nonce =~ ^[0-9a-f]{32}$ ]] || ! payload=$(locked bot_f2b_take_confirmation "$chat" "$nonce"); then
     tg_send "$chat" 'ℹ️ Подтверждение недействительно или истекло. Повторите /unban.'
     return
   fi
-  if [[ $action == cancel ]]; then tg_send "$chat" 'Разблокировка отменена.'; return; fi
+  if [[ $action == cancel ]]; then tg_send "$chat" 'Действие отменено.'; return; fi
+  case $payload in
+    ban:*)
+      kind=ban; target=${payload#ban:}
+      [[ $target =~ ^[0-9A-Fa-f:.]{1,45}$ ]] || return 1
+      if f2b_client set sshd banip "$target" >/dev/null 2>&1; then
+        f2b_stats_record_event ban "$target" "tg:$chat"
+        result=banned; message="🔒 <code>$target</code> заблокирован в jail sshd."
+      else
+        result=failed; message="❌ Не удалось заблокировать <code>$target</code> в jail sshd."
+      fi
+      printf 'autoxray-bot: fail2ban jail=sshd action=ban admin=%s ip=%s result=%s\n' "$chat" "$target" "$result" >&2
+      tg_send "$chat" "$message"
+      return ;;
+    unban_all:*)
+      if f2b_client unban --all >/dev/null 2>&1; then
+        f2b_stats_record_event unban_all all "tg:$chat"
+        result=unbanned_all; message="✅ Все IP разблокированы в jail sshd."
+      else
+        result=failed; message="❌ Не удалось разблокировать все IP в jail sshd."
+      fi
+      printf 'autoxray-bot: fail2ban jail=sshd action=unban_all admin=%s ip=all result=%s\n' "$chat" "$result" >&2
+      tg_send "$chat" "$message"
+      return ;;
+    reload:*)
+      if f2b_reload_sshd >/dev/null 2>&1; then
+        f2b_stats_record_event reload sshd "tg:$chat"
+        result=reloaded; message="✅ Jail <code>sshd</code> перезагружен."
+      else
+        result=failed; message="❌ Не удалось перезагрузить jail <code>sshd</code>."
+      fi
+      printf 'autoxray-bot: fail2ban jail=sshd action=reload admin=%s ip=sshd result=%s\n' "$chat" "$result" >&2
+      tg_send "$chat" "$message"
+      return ;;
+    ign_add:*)
+      kind=ignore_add; target=${payload#ign_add:}
+      if f2b_ignore_add "$target" "tg:$chat" >/dev/null 2>&1; then
+        result=added; message="✅ <code>$target</code> добавлен в белый список Fail2ban."
+      else
+        result=failed; message="❌ Не удалось добавить <code>$target</code> в белый список."
+      fi
+      printf 'autoxray-bot: fail2ban jail=sshd action=%s admin=%s ip=%s result=%s\n' "$kind" "$chat" "$target" "$result" >&2
+      tg_send "$chat" "$message"
+      return ;;
+    ign_del:*)
+      kind=ignore_del; target=${payload#ign_del:}
+      f2b_ignore_del "$target" "tg:$chat" >/dev/null 2>&1 || rc=$?
+      if [[ $rc -eq 0 ]]; then
+        result=deleted; message="✅ <code>$target</code> удалён из белого списка Fail2ban."
+      else
+        result=failed; message="❌ Не удалось удалить <code>$target</code> из белого списка."
+      fi
+      printf 'autoxray-bot: fail2ban jail=sshd action=%s admin=%s ip=%s result=%s\n' "$kind" "$chat" "$target" "$result" >&2
+      tg_send "$chat" "$message"
+      return ;;
+  esac
+  ip=$payload
   [[ $ip =~ ^[0-9A-Fa-f:.]{1,45}$ ]] || return 1
   if ! banned=$(f2b_is_banned "$ip" 2>/dev/null); then bot_f2b_unavailable "$chat"; return; fi
   if [[ $banned == 0 ]]; then
@@ -5092,14 +5663,50 @@ bot_f2b_finish() { # chat nonce do|cancel
       result=failed; message="❌ Fail2ban вернул ошибку при разблокировке <code>$ip</code>."
     fi
   elif [[ $unban_ok == 1 && $changed == 1 ]]; then
+    f2b_stats_record_event unban "$ip" "tg:$chat"
     result=unbanned; message="✅ <code>$ip</code> разблокирован в jail sshd."
   elif [[ $unban_ok == 1 && $changed == 0 ]]; then
     result=already_clear; message="ℹ️ <code>$ip</code> уже не заблокирован в jail sshd."
   else
+    f2b_stats_record_event unban "$ip" "tg:$chat"
     result=confirmed_clear; message="✅ <code>$ip</code> больше не заблокирован в jail sshd."
   fi
   printf 'autoxray-bot: fail2ban jail=sshd action=unban admin=%s ip=%s result=%s\n' "$chat" "$ip" "$result" >&2
   tg_send "$chat" "$message"
+}
+
+bot_f2b_cmd() { # chat args...
+  local chat=$1; shift || true
+  local sub=${1:-status}; shift || true
+  bot_f2b_admin "$chat" || return 0
+  case $sub in
+    status) bot_f2b_report "$chat" 0 ;;
+    stats)
+      local p=${1:-7}
+      case $p in 24h|1) p=1 ;; 7d|7) p=7 ;; 30d|30) p=30 ;; all) p=all ;; *) p=7 ;; esac
+      bot_f2b_stats "$chat" "$p" ;;
+    ban) bot_f2b_confirm_ban "$chat" "${1:-}" ;;
+    unban)
+      if [[ ${1:-} == all || ${1:-} == --all ]]; then
+        bot_f2b_confirm_action "$chat" unban_all all "🔓 Разблокировать <b>все</b> IP в Fail2ban SSH?"
+      else
+        bot_f2b_confirm "$chat" "${1:-}"
+      fi ;;
+    ignore)
+      case ${1:-list} in
+        list) bot_f2b_ignore_view "$chat" ;;
+        add) bot_f2b_confirm_ignore "$chat" add "${2:-}" ;;
+        del) bot_f2b_confirm_ignore "$chat" del "${2:-}" ;;
+        *) tg_send "$chat" 'Использование: <code>/f2b ignore list|add|del IP|CIDR</code>' ;;
+      esac ;;
+    notify)
+      case ${1:-} in
+        on) st_edit '.fail2ban.notify = true'; tg_send "$chat" '🔔 Уведомления о новых банах Fail2ban включены.' ;;
+        off) st_edit '.fail2ban.notify = false'; tg_send "$chat" '🔕 Уведомления о новых банах Fail2ban выключены.' ;;
+        *) tg_send "$chat" 'Использование: <code>/f2b notify on|off</code>' ;;
+      esac ;;
+    *) tg_send "$chat" 'Использование: <code>/f2b status|stats|ban|unban|ignore|notify</code>' ;;
+  esac
 }
 
 # Кнопка обновления появляется только для релиза с корректным номером выше установленного.
@@ -5305,8 +5912,9 @@ bot_help() {
 /warp — состояние WARP
 /rules — серверные правила Xray (direct)
 /rule <code>allow|block|del домен</code> — исключения
-/fail2ban — статистика SSH-защиты и список банов
-/unban <code>IP</code> — разблокировать адрес в Fail2ban SSH с подтверждением
+/fail2ban — статистика SSH-защиты, список банов и управление
+/f2b <code>stats|ignore|notify</code> — расширенное управление Fail2ban
+/ban <code>IP</code>, /unban <code>IP</code> — бан и разбан в Fail2ban SSH с подтверждением
 /id — ваш Telegram ID
 EOF
 }
@@ -5495,10 +6103,24 @@ bot_callback() { # chat message_id callback_id data
   tg_answer "$cbid"
   case $a in
     bc) if [[ $b == ok && -s $AX_ETC/.broadcast.txt ]]; then bot_broadcast_send "$chat"; else rm -f "$AX_ETC/.broadcast.txt"; tg_send "$chat" "Рассылка отменена."; fi ;;
+    menu) if [[ -n $mid ]]; then tg_edit "$chat" "$mid" "$(bot_help)" "$BOT_MAIN_KB"; else tg_send "$chat" "$(bot_help)" "$BOT_MAIN_KB"; fi ;;
     f2b)
       case $b in
         p) [[ -z $d ]] && bot_f2b_report "$chat" "$c" "$mid" ;;
+        stats) [[ -z $d ]] && bot_f2b_stats "$chat" "${c:-7}" "$mid" ;;
+        ign) [[ -z $c && -z $d ]] && bot_f2b_ignore_view "$chat" "$mid" ;;
+        mgr) [[ -z $c && -z $d ]] && bot_f2b_manage "$chat" "$mid" ;;
+        ntf)
+          bot_f2b_admin "$chat" || return 0
+          case $c in
+            on) st_edit '.fail2ban.notify = true' ;;
+            off) st_edit '.fail2ban.notify = false' ;;
+          esac
+          bot_f2b_manage "$chat" "$mid" ;;
         ask) bot_f2b_confirm "$chat" "${data#f2b:ask:}" ;;
+        askall) bot_f2b_confirm_action "$chat" unban_all all "🔓 Разблокировать <b>все</b> IP в Fail2ban SSH?" ;;
+        askrel) bot_f2b_confirm_action "$chat" reload sshd "🔄 Перезагрузить jail <code>sshd</code> в Fail2ban?" ;;
+        askigndel) bot_f2b_confirm_ignore "$chat" del "${data#f2b:askigndel:}" ;;
         do|cancel) [[ -z $d ]] && bot_f2b_finish "$chat" "$c" "$b" ;;
       esac ;;
     rules) bot_rules_show "$chat" ;;
@@ -5586,6 +6208,9 @@ bot_command() { # chat текст
     /start|/help) tg_send "$chat" "$(bot_help)" "$BOT_MAIN_KB" ;;
     /status) bot_do cmd_status; tg_send "$chat" "$(printf '%s' "$BOT_OUT" | tg_pre)" "$(bot_status_kb)" ;;
     /fail2ban) bot_f2b_report "$chat" 0 ;;
+    /f2b) bot_f2b_cmd "$chat" "${a[@]}" ;;
+    /ban) if (( ${#a[@]} == 1 )); then bot_f2b_confirm_ban "$chat" "$name"
+          else tg_send "$chat" 'Используйте <code>/ban IP</code>.'; fi ;;
     /unban) if (( ${#a[@]} == 1 )); then bot_f2b_confirm "$chat" "$name"
             else tg_send "$chat" 'Используйте <code>/unban IP</code>.'; fi ;;
     /update)
@@ -6268,7 +6893,7 @@ usage() {
   echo -e "  ${C}autoxray ips${N} ${D}[имя]${N}  ${C}unban${N} <имя|--all>   ${D}лимит одновременных IP и блокировки${N}"
   echo -e "  ${C}autoxray user devices${N} <имя> ${D}[del №|all]${N}   ${D}устройства по HWID (лимит: user set --devices N)${N}"
   echo -e "  ${C}autoxray user set${N} <имя> ${D}--trust 1.2.3.4|1.2.3.0/24  --untrust IP|all${N}   ${D}доверенные адреса: не считаются в лимите IP${N}"
-  echo -e "  ${C}autoxray report${N} list|build [имя]|url <имя>|purge <имя>|keep <дней>   ${D}html-отчёты о посещениях (user set --report on)${N}"
+  echo -e "  ${C}autoxray report${N} list|build [имя]|url <имя>|purge <имя>|keep <дней>|noise on|off|exclude ...   ${D}html-отчёты о посещениях${N}"
   echo -e "  ${C}autoxray user find${N} <текст>  ${C}user list${N} --tag метка   ${D}поиск по имени, заметке и меткам${N}"
   echo -e "  ${C}autoxray route${N} list|add direct|proxy|block <домен|сеть>|del|preset push on|off   ${D}свои правила маршрутов в подписках${N}"
   echo -e "  ${C}autoxray user export${N} <имя|all> [файл] [--with-traffic] [--with-devices]  ${D}экспорт пользователей в JSON${N}"
@@ -6296,6 +6921,7 @@ usage() {
   echo -e "  ${C}autoxray rules${N} status|set KEY on|off|allow DOMAIN|block DOMAIN|del DOMAIN  ${D}серверные правила direct${N}"
   echo -e "  ${C}autoxray firewall${N} [--dry-run]  ${D}🔥 настроить ufw (SSH, 80, 443)${N}"
   echo -e "  ${C}autoxray setup-fail2ban${N}        ${D}включить Fail2ban для SSH или сверить его порты${N}"
+  echo -e "  ${C}autoxray fail2ban${N} status|stats|ban|unban|ignore|notify   ${D}статистика и управление Fail2ban SSH${N}"
   echo -e "  ${C}autoxray hop${N} on [20000-30000]|off|status   ${D}Hysteria2 меняет UDP-порты (port hopping)${N}"
   echo -e "${H}Обслуживание${N}"
   echo -e "  ${C}autoxray backup${N} [файл]  ${C}restore${N} [--check|--yes] <файл>  ${C}render${N}  ${D}пересобрать конфиги${N}"
@@ -6345,6 +6971,7 @@ main() {
     import)       cmd_export_import import "$@" ;;
     setup-cron)   cmd_setup_cron ;;
     setup-fail2ban) cmd_setup_fail2ban "$@" ;;
+    fail2ban|f2b) cmd_fail2ban "$@" ;;
     doctor)       cmd_doctor ;;
     geo-update)   need_root; cmd_geo_update "$@" ;;
     firewall)     cmd_firewall "$@" ;;

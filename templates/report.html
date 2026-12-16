@@ -94,7 +94,7 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
     <table><thead><tr><th>День</th><th>Подключений</th><th>Адресов</th><th>IP клиента</th></tr></thead><tbody id="rank">{{S_RANK}}</tbody></table>
   </section>
 
-  <footer>Подключение это одно TCP-соединение или UDP-поток через сервер. Адреса и домены показаны так, как их запросил клиент.</footer>
+  <footer>Подключение это одно TCP-соединение или UDP-поток через сервер. Адреса и домены показаны так, как их запросил клиент.<span id="fnote"></span></footer>
 </div>
 
 <script>
@@ -122,9 +122,9 @@ var ICONS = {{ICONS}};    // иконки сайтов подгружает бр
     var from=Math.max(0,i-range+1);return days.slice(from,i+1)
   }
   function agg(list){
-    var r={total:0,blocked:0,hours:new Array(24).fill(0),hosts:{},ports:{},out:{},src:{}};
+    var r={total:0,blocked:0,filtered:0,hours:new Array(24).fill(0),hosts:{},ports:{},out:{},src:{}};
     list.forEach(function(d){
-      r.total+=d.total||0;r.blocked+=d.blocked||0;
+      r.total+=d.total||0;r.blocked+=d.blocked||0;r.filtered+=d.filtered||0;
       (d.hours||[]).forEach(function(v,h){r.hours[h]+=v});
       Object.keys(d.hosts||{}).forEach(function(k){add(r.hosts,k,d.hosts[k])});
       Object.keys(d.ports||{}).forEach(function(k){add(r.ports,k,d.ports[k])});
@@ -164,14 +164,15 @@ var ICONS = {{ICONS}};    // иконки сайтов подгружает бр
       var sub=top(d.hosts,8).map(function(h){return '<div><span>'+esc(h[0])+'</span><span>'+fmt(h[1])+'</span></div>'}).join("");
       return '<details><summary><span>📱 '+esc(x[0])+small(x[0])+'</span><span class="muted">'+fmt(x[1])+' · '+p+'%</span></summary><div class="sub"><div><span>Активность</span><span>'+esc(d.first)+' – '+esc(d.last)+'</span></div>'+sub+'</div></details>'}).join(""):'<div class="empty">Нет данных</div>';
     rows($("ports"),top(r.ports,8),r.total);
-    var cols={direct:"var(--accent)",warp:"var(--accent2)",block:"var(--bad)"},tot=0;Object.keys(r.out).forEach(function(k){tot+=r.out[k]});
+    var cols={direct:"var(--accent)","ax-policy-direct":"var(--accent)",warp:"var(--accent2)",block:"var(--bad)","block-bt":"var(--bad)"},tot=0;Object.keys(r.out).forEach(function(k){tot+=r.out[k]});
     $("stack").innerHTML=Object.keys(r.out).map(function(k){return '<i style="width:'+(tot?r.out[k]*100/tot:0)+'%;background:'+(cols[k]||"var(--warn)")+'"></i>'}).join("");
-    var names={direct:"напрямую с сервера",warp:"через WARP",block:"заблокировано"};
+    var names={direct:"напрямую с сервера","ax-policy-direct":"напрямую (правило)",warp:"через WARP",block:"заблокировано","block-bt":"заблокировано (BitTorrent)"};
     $("legend").innerHTML=Object.keys(r.out).map(function(k){return '<span><b style="background:'+(cols[k]||"var(--warn)")+'"></b>'+(names[k]||esc(k))+': '+fmt(r.out[k])+'</span>'}).join("")||'<span>Нет данных</span>';
     var dm=Math.max.apply(null,days.map(function(d){return d.total||0}).concat([1]));
     $("days").innerHTML=days.map(function(d){return '<i data-d="'+d.date+'" class="'+(list.indexOf(d)>=0?"sel":"")+'" title="'+d.date+': '+fmt(d.total)+'" style="height:'+Math.max(3,(d.total||0)*100/dm)+'%"></i>'}).join("");
     $("rank").innerHTML=days.slice().sort(function(a,b){return (b.total||0)-(a.total||0)}).map(function(d){
       return '<tr class="dayrow'+(d.date===sel?" sel":"")+'" data-d="'+d.date+'"><td>'+d.date+'</td><td>'+fmt(d.total)+'</td><td>'+fmt(Object.keys(d.hosts||{}).length)+'</td><td>'+fmt(Object.keys(d.src||{}).length)+'</td></tr>'}).join("")||'<tr><td colspan="4" class="empty">Данных пока нет: отчёт наполняется по мере использования</td></tr>';
+    var fn=$("fnote");if(fn)fn.textContent=r.filtered>0?" · Скрыто служебного трафика (DNS/DoH/NTP/проверки сети): "+fmt(r.filtered):"";
   }
   $("day").innerHTML=days.slice().reverse().map(function(d){return '<option>'+d.date+'</option>'}).join("")||'<option>нет данных</option>';
   $("day").onchange=function(){sel=this.value;render()};

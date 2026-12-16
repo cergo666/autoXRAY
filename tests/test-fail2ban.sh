@@ -41,8 +41,27 @@ case $* in
     touch active ;;
   'status sshd')
     [[ -e active ]] || exit 1
-    printf 'Status for the jail: sshd\n  Currently failed: 1\n  Total failed: 19\n  Currently banned: %s\n  Total banned: 29\n' "$(wc -l <bans)" ;;
+    tb=29; [[ -f total_banned ]] && tb=$(cat total_banned)
+    tf=19; [[ -f total_failed ]] && tf=$(cat total_failed)
+    printf 'Status for the jail: sshd\n  Currently failed: 1\n  Total failed: %s\n  Currently banned: %s\n  Total banned: %s\n' "$tf" "$(wc -l <bans)" "$tb" ;;
   'get sshd banip') tr '\n' ' ' <bans ;;
+  'get sshd ignoreip')
+    printf 'These IP addresses/networks are ignored:\n|- 127.0.0.1/8\n|- ::1\n'
+    [[ -f ignoreips ]] && while IFS= read -r i; do [[ -n $i ]] && printf '`- %s\n' "$i"; done <ignoreips || true ;;
+  'set sshd addignoreip '*)
+    [[ $# == 4 ]] || exit 1
+    printf '%s\n' "$4" >>ignoreips ;;
+  'set sshd delignoreip '*)
+    [[ $# == 4 ]] || exit 1
+    if [[ -f ignoreips ]]; then grep -Fxv -- "$4" ignoreips >ignoreips.next || true; mv -- ignoreips.next ignoreips; fi ;;
+  'set sshd banip '*)
+    [[ $# == 4 ]] || exit 1
+    grep -Fxq -- "$4" bans || printf '%s\n' "$4" >>bans
+    tb=29; [[ -f total_banned ]] && tb=$(cat total_banned); echo $((tb + 1)) >total_banned
+    echo 1 ;;
+  'unban --all')
+    : >bans
+    echo 1 ;;
   'get sshd banned '*)
     if [[ -e bad-reply ]]; then printf '%s\n' 'unexpected response'; exit 0; fi
     if grep -Fxq -- "$4" bans; then echo 1; else echo 0; fi ;;
@@ -295,3 +314,64 @@ assert_contains "$TG_MSG" 'больше не заблокирован в jail ss
 grep -Fq 'ip=198.51.100.3 result=confirmed_clear' "$FIXTURE/audit.log"
 if grep -Fxq '198.51.100.3' "$FIXTURE/bans"; then echo 'FAIL: ban remains after verified unban'; exit 1; fi
 printf 'OK: ban status verified when unban succeeded before a client timeout\n'
+
+# --- Extended Fail2ban stats, whitelist, and bot management ---
+rm -f "$FIXTURE/unban-late-error"
+export F2B_STATS="$AX_ETC/fail2ban-stats.json"
+export F2B_IGNORE_FILE="$FIXTURE/91-autoxray-ignoreip.local"
+printf '198.51.100.20\n' >"$FIXTURE/bans"
+echo 30 >"$FIXTURE/total_banned"
+echo 20 >"$FIXTURE/total_failed"
+f2b_stats_collect
+jq -e '.initialized == true and .totals.bans == 30 and .totals.failed == 20' "$F2B_STATS" >/dev/null
+
+# Simulate new ban + notification enabled
+st_edit '.fail2ban.notify = true'
+printf '198.51.100.21\n' >>"$FIXTURE/bans"
+echo 31 >"$FIXTURE/total_banned"
+echo 23 >"$FIXTURE/total_failed"
+f2b_stats_collect
+jq -e '.totals.bans == 31 and .totals.failed == 23 and .ips["198.51.100.21"].bans == 1' "$F2B_STATS" >/dev/null
+assert_contains "$TG_MSG" '198.51.100.21'
+
+# Simulate fail2ban restart (counter reset to 1)
+echo 1 >"$FIXTURE/total_banned"
+echo 3 >"$FIXTURE/total_failed"
+f2b_stats_collect
+jq -e '.totals.bans == 32 and .totals.failed == 26' "$F2B_STATS" >/dev/null
+
+# Bot stats view and period switch
+callback 10001 10001 private 'f2b:stats:7'
+assert_contains "$TG_MSG" 'Статистика Fail2ban'
+assert_contains "$TG_MSG" '198.51.100.21'
+
+# Bot whitelist add/view/del + loopback protection
+message 10001 10001 private '/f2b ignore add 203.0.113.0/24'
+assert_contains "$TG_MSG" 'Добавить <code>203.0.113.0/24</code>'
+callback 10001 10001 private "$(confirm_data)" 2>>"$FIXTURE/audit.log"
+assert_contains "$TG_MSG" 'добавлен в белый список'
+grep -Fq '203.0.113.0/24' "$F2B_IGNORE_FILE"
+callback 10001 10001 private 'f2b:ign'
+assert_contains "$TG_MSG" '203.0.113.0/24'
+callback 10001 10001 private 'f2b:askigndel:127.0.0.1/8'
+assert_contains "$TG_MSG" 'нельзя удалить'
+callback 10001 10001 private 'f2b:askigndel:203.0.113.0/24'
+callback 10001 10001 private "$(confirm_data)" 2>>"$FIXTURE/audit.log"
+assert_contains "$TG_MSG" 'удалён из белого списка'
+
+# Bot /ban and unban-all + manage view
+message 10001 10001 private '/ban 198.51.100.99'
+assert_contains "$TG_MSG" 'Заблокировать <code>198.51.100.99</code>'
+callback 10001 10001 private "$(confirm_data)" 2>>"$FIXTURE/audit.log"
+assert_contains "$TG_MSG" 'заблокирован в jail sshd'
+grep -Fxq '198.51.100.99' "$FIXTURE/bans"
+
+callback 10001 10001 private 'f2b:mgr'
+assert_contains "$TG_MSG" 'Управление Fail2ban'
+callback 10001 10001 private 'f2b:ntf:off'
+assert_contains "$TG_MSG" 'выключены'
+callback 10001 10001 private 'f2b:askall'
+callback 10001 10001 private "$(confirm_data)" 2>>"$FIXTURE/audit.log"
+assert_contains "$TG_MSG" 'Все IP разблокированы'
+[[ ! -s $FIXTURE/bans ]]
+printf 'OK: persistent Fail2ban stats, restart resilience, whitelist, /ban, unban-all and bot UI\n'

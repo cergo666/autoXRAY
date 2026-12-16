@@ -125,6 +125,40 @@ nr=$(next_reset_ts monthly); [[ $nr -gt $(date +%s) ]] && ok_test "monthly → $
 nr=$(next_reset_ts weekly); [[ $nr -gt $(date +%s) ]] && ok_test "weekly → $nr" || fail_test "weekly"
 nr=$(next_reset_ts never); [[ "$nr" == "0" ]] && ok_test "never → $nr" || fail_test "never → $nr"
 
+# -------------------------------------------------------- report_parse (фильтрация шума и IPv6)
+echo "== report_parse: фильтрация DNS/DoH/NTP/проверок сети и IPv6 =="
+
+rp_log=$(cat <<'LOG'
+2026/12/16 10:00:01.0 from 10.0.0.1:1001 accepted udp:8.8.8.8:53 [in >> direct] email: u1
+2026/12/16 10:00:02.0 from 10.0.0.1:1002 accepted tcp:dns.google:443 [in >> direct] email: u1
+2026/12/16 10:00:03.0 from 10.0.0.1:1003 accepted tcp:cloudflare-dns.com:443 [in >> direct] email: u1
+2026/12/16 10:00:04.0 from 10.0.0.1:1004 accepted tcp:1.1.1.1:853 [in >> direct] email: u1
+2026/12/16 10:00:05.0 from 10.0.0.1:1005 accepted udp:[2606:4700:4700::1111]:443 [in >> direct] email: u1
+2026/12/16 10:00:06.0 from 10.0.0.1:1006 accepted udp:pool.ntp.org:123 [in >> direct] email: u1
+2026/12/16 10:00:07.0 from 10.0.0.1:1007 accepted tcp:connectivitycheck.gstatic.com:80 [in >> direct] email: u1
+2026/12/16 10:00:08.0 from 10.0.0.1:1008 accepted tcp:example.com:443 [in >> direct] email: u1
+2026/12/16 10:00:09.0 from [2001:db8::9]:55555 accepted tcp:[2001:db8::5]:443 [in >> block-bt] email: u1
+2026/12/16 10:00:10.0 from 10.0.0.1:1010 accepted tcp:telemetry.example.net:443 [in >> direct] email: u1
+LOG
+)
+
+rp_flt=$(report_parse 1 "telemetry.example.net" 1 <<<"$rp_log")
+[[ $rp_flt == *"example.com"* ]] && ok_test "example.com сохранён" || fail_test "example.com пропал"
+[[ $rp_flt == *"2001:db8::5"$'\t'"443"$'\t'"block-bt"* ]] && ok_test "IPv6 host/port и block-bt разобраны" || fail_test "IPv6/block-bt: $rp_flt"
+[[ $rp_flt != *"dns.google"* && $rp_flt != *"1.1.1.1"* && $rp_flt != *"8.8.8.8"* && $rp_flt != *"pool.ntp.org"* && $rp_flt != *"connectivitycheck.gstatic.com"* && $rp_flt != *"telemetry.example.net"* ]] \
+  && ok_test "DNS/DoH/NTP/проверки сети/extra отфильтрованы" || fail_test "шум остался: $rp_flt"
+[[ $rp_flt == *$'\t'"-1"$'\t\t\t\t\t'"8"$'\t\t'* ]] && ok_test "счётчик скрытых строк = 8" || fail_test "счётчик скрытых строк: $rp_flt"
+
+rp_raw=$(report_parse 0 "" 0 <<<"$rp_log")
+[[ $rp_raw == *"dns.google"* && $rp_raw == *"8.8.8.8"* ]] && ok_test "flt=0 сохраняет весь трафик" || fail_test "flt=0 сломан"
+
+rp_empty=$(mktemp)
+echo '{}' >"$rp_empty"
+rp_json=$(jq -Rn --slurpfile old "$rp_empty" "$REPORT_MERGE_JQ" <<<"$rp_flt")
+rm -f "$rp_empty"
+jq -e '.total == 2 and .blocked == 1 and .filtered == 8 and .out["block-bt"] == 1' <<<"$rp_json" >/dev/null \
+  && ok_test "REPORT_MERGE_JQ: total=2, blocked=1 (block-bt), filtered=8" || fail_test "REPORT_MERGE_JQ: $rp_json"
+
 echo
 echo "================================"
 echo "  ✅ пройдено: $PASS"
