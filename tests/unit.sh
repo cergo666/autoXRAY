@@ -246,6 +246,19 @@ mkdir -p "$REPORT_WEB/f2btok123456789012345" "$REPORT_WEB/dashtok12345678901234"
 report_build_all >/dev/null
 [[ -d $REPORT_WEB/f2btok123456789012345 && -d $REPORT_WEB/dashtok12345678901234 && ! -d $REPORT_WEB/stale123456789012345 ]] \
   && ok_test "report_build_all: сохраняет каталоги Fail2ban и дашборда" || fail_test "report_build_all keep"
+(
+  cat >"$ut_dir/fake_curl" <<'SH'
+#!/usr/bin/env bash
+url="${*: -1}"
+if [[ $url == "https://github.com/test/repo/raw/v1/file" ]]; then exit 28; fi
+if [[ $url == "https://gh-proxy.org/https://github.com/test/repo/raw/v1/file" ]]; then printf 'MIRROR-OK\n'; exit 0; fi
+exit 1
+SH
+  chmod +x "$ut_dir/fake_curl"
+  CURL="$ut_dir/fake_curl"
+  out=$(gh_curl "https://github.com/test/repo/raw/v1/file")
+  [[ $out == "MIRROR-OK" ]]
+) && ok_test "gh_curl: автоматический переход на зеркало при таймауте GitHub" || fail_test "gh_curl mirror"
 rm -rf "$ut_dir"
 
 echo

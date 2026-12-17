@@ -17,7 +17,7 @@ BOLD='\033[1m'
 DIM='\033[2m'
 NC='\033[0m'
 
-AX_RELEASE="3.19.4"
+AX_RELEASE="3.20.0"
 AX_REF_DEFAULT="main"   # при выпуске релиза заменяется на тег (см. .github/workflows/release.yml)
 AX_REF="${AUTOXRAY_REF:-$AX_REF_DEFAULT}"
 RAW="${AUTOXRAY_RAW:-https://raw.githubusercontent.com/cergo666/autoXRAY}/$AX_REF"
@@ -128,9 +128,25 @@ if [[ -n $EXISTING_MODE && $(jq -r .domain "$AX_STATE") != "$DOMAIN" ]]; then
     die "На сервере уже настроен другой домен. Проверьте $AX_STATE."
 fi
 
-# fetch <путь в репозитории> — печатает файл в stdout (локальная копия или raw.githubusercontent)
+GH_MIRRORS=("https://gh-proxy.org/" "https://gh-proxy.com/")
+gh_curl() {
+    local url=$1; shift
+    curl -fsSL "$@" "$url" && return 0
+    if [[ $url == https://github.com/* || $url == https://raw.githubusercontent.com/* ]]; then
+        local m
+        for m in "${GH_MIRRORS[@]}"; do
+            curl -fsSL "$@" "${m}${url}" && return 0
+        done
+        if [[ $url =~ ^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$ ]]; then
+            curl -fsSL "$@" "https://cdn.jsdelivr.net/gh/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}@${BASH_REMATCH[3]}/${BASH_REMATCH[4]}" && return 0
+        fi
+    fi
+    return 1
+}
+
+# fetch <путь в репозитории> — печатает файл в stdout (локальная копия или raw.githubusercontent + зеркала)
 fetch() {
-    if [[ -n "$AUTOXRAY_SRC" ]]; then cat "$AUTOXRAY_SRC/$1"; else curl -fsSL --retry 2 "$RAW/$1"; fi
+    if [[ -n "$AUTOXRAY_SRC" ]]; then cat "$AUTOXRAY_SRC/$1"; else gh_curl "$RAW/$1" --retry 2; fi
 }
 
 # ask <ПЕРЕМЕННАЯ> <вопрос> <по умолчанию> — если переменная уже задана в окружении, не спрашиваем
@@ -345,7 +361,7 @@ done
 
 # Релиз с тегом (vX.Y.Z) сверяется с контрольными суммами, опубликованными вместе с ним. Источник main и локальная копия не проверяются.
 if [[ -z "$AUTOXRAY_SRC" && "$AX_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    SUMS=$(curl -fsSL --retry 2 "$SUMS_URL") || die "Не удалось получить контрольные суммы релиза ($SUMS_URL). Файлы не установлены."
+    SUMS=$(gh_curl "$SUMS_URL" --retry 2) || die "Не удалось получить контрольные суммы релиза ($SUMS_URL). Файлы не установлены."
     for t in "${RELEASE_FILES[@]}"; do
         [[ $(printf '%s\n' "$SUMS" | awk -v f="$t" '$2 == f || $2 == "*" f {n++} END {print n+0}') == 1 ]] || die "Манифест релиза не содержит единственную сумму $t."
     done
@@ -408,7 +424,7 @@ install_stage "3/6" "Ядро Xray"
 XRAY_INSTALLER=$(mktemp)
 XRAY_INSTALLER_URL="${AX_XRAY_INSTALLER:-https://raw.githubusercontent.com/XTLS/Xray-install/04e6f3bd9534811ed901a48c47b2c042dd64eb3a/install-release.sh}"
 XRAY_INSTALLER_SHA256="${AX_XRAY_INSTALLER_SHA256:-934ecb26ded1089f849ac238d5170f1159fe4b6ca300d4f1e67730bd41fe58cf}"
-curl -fsSL --retry 2 "$XRAY_INSTALLER_URL" -o "$XRAY_INSTALLER" && [ -s "$XRAY_INSTALLER" ] \
+gh_curl "$XRAY_INSTALLER_URL" --retry 2 -o "$XRAY_INSTALLER" && [ -s "$XRAY_INSTALLER" ] \
     || die "Не удалось скачать установщик Xray (GitHub недоступен?)"
 printf '%s  %s\n' "$XRAY_INSTALLER_SHA256" "$XRAY_INSTALLER" | sha256sum -c --quiet - \
     || die "SHA-256 установщика Xray не совпал; выполнение остановлено."

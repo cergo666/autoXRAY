@@ -9,11 +9,29 @@ set -uo pipefail
 # bash >= 5.2: '&' в замене ${var//a/b} — спецсимвол; ссылки содержат '&'
 shopt -u patsub_replacement 2>/dev/null || true
 
-AX_VERSION="3.19.4"
+AX_VERSION="3.20.0"
 AX_REPO="cergo666/autoXRAY"
 XRAY_TESTED="v26.10.31"          # версия ядра, с которой этот релиз проверен тестами
 XRAY_RULES_MIN="v26.10.31"       # Freedom finalRules проверяет фактический адрес соединения
 API="${AX_API:-https://api.github.com}"
+GH_MIRRORS=("https://gh-proxy.org/" "https://gh-proxy.com/")
+
+# Скачивание с GitHub с автоматическим переходом на зеркала, если github.com / raw недоступен
+gh_curl() { # <url> [extra curl args...]
+  local url=$1; shift
+  "$CURL" -fsSL "$@" "$url" && return 0
+  [[ ${AX_NO_MIRRORS:-0} == 1 ]] && return 1
+  if [[ $url == https://github.com/* || $url == https://raw.githubusercontent.com/* ]]; then
+    local m
+    for m in "${GH_MIRRORS[@]}"; do
+      "$CURL" -fsSL "$@" "${m}${url}" && return 0
+    done
+    if [[ $url =~ ^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$ ]]; then
+      "$CURL" -fsSL "$@" "https://cdn.jsdelivr.net/gh/${BASH_REMATCH[1]}/${BASH_REMATCH[2]}@${BASH_REMATCH[3]}/${BASH_REMATCH[4]}" && return 0
+    fi
+  fi
+  return 1
+}
 AX_ETC="${AX_ETC:-/etc/autoxray}"
 STATE="$AX_ETC/state.json"
 TRAFFIC="$AX_ETC/traffic.json"
@@ -86,6 +104,10 @@ latest_ax() { # [force|refresh]
       resp=$("$CURL" -fsS --max-time 3 "$API/repos/$AX_REPO/releases/latest" 2>/dev/null) || resp=''
       tag=$(jq -r '.tag_name // empty' <<<"$resp" 2>/dev/null) || tag=''
       body=$(jq -r '.body // empty' <<<"$resp" 2>/dev/null | tr -d '\r') || body=''
+      if [[ -z $tag && $API == https://api.github.com && ${AX_NO_MIRRORS:-0} != 1 ]]; then
+        tag=$(gh_curl "https://raw.githubusercontent.com/$AX_REPO/main/VERSION" --max-time 5 2>/dev/null | tr -d '[:space:]') || tag=''
+        [[ $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || tag=''
+      fi
     fi
     if [[ -n $tag ]]; then
       if mkdir -p "$AX_ETC" 2>/dev/null && tmp=$(mktemp "$cache.XXXXXX" 2>/dev/null); then
@@ -5665,7 +5687,7 @@ xray_installer() {
     url="https://raw.githubusercontent.com/XTLS/Xray-install/04e6f3bd9534811ed901a48c47b2c042dd64eb3a/install-release.sh"
     sha="934ecb26ded1089f849ac238d5170f1159fe4b6ca300d4f1e67730bd41fe58cf"
   fi
-  if ! "$CURL" -fsSL --max-time 60 "$url" -o "$f" || [[ ! -s $f ]]; then
+  if ! gh_curl "$url" --max-time 60 -o "$f" || [[ ! -s $f ]]; then
     rm -f "$f"; warn "Не удалось скачать установщик Xray (GitHub недоступен?)"; return 1
   fi
   if [[ ! $sha =~ ^[[:xdigit:]]{64}$ ]] || ! printf '%s  %s\n' "$sha" "$f" | sha256sum -c --quiet -; then
@@ -6001,8 +6023,12 @@ cmd_self_update() { (
   local tag=${1:-} admin=${2:-} raw tmp f snap dest hash
   local files=() assets=() new_paths=()
   if [[ -z $tag ]]; then
-    tag=$("$CURL" -fsS --max-time 15 "$API/repos/$AX_REPO/releases/latest" | jq -r '.tag_name // empty')
-    [[ -n $tag ]] || die "Не удалось узнать последний релиз (GitHub API недоступен)."
+    tag=$("$CURL" -fsS --max-time 15 "$API/repos/$AX_REPO/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || tag=''
+    if [[ -z $tag && $API == https://api.github.com && ${AX_NO_MIRRORS:-0} != 1 ]]; then
+      tag=$(gh_curl "https://raw.githubusercontent.com/$AX_REPO/main/VERSION" --max-time 10 2>/dev/null | tr -d '[:space:]') || tag=''
+      [[ $tag =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || tag=''
+    fi
+    [[ -n $tag ]] || die "Не удалось узнать последний релиз (GitHub API и зеркала недоступны)."
   fi
   [[ $tag == v* ]] || tag="v$tag"
   [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Версия вида vX.Y.Z"
@@ -6016,7 +6042,7 @@ cmd_self_update() { (
   raw="${AX_RAW_BASE:-https://raw.githubusercontent.com/$AX_REPO}/$tag"
   tmp=$(mktemp -d) || die 'Не удалось создать временный каталог обновления.'
   trap 'rm -rf -- "$tmp"' EXIT
-  "$CURL" -fsSL --max-time 30 "$raw/autoxray" -o "$tmp/autoxray" || die "Не удалось скачать autoxray ($tag)"
+  gh_curl "$raw/autoxray" --max-time 30 -o "$tmp/autoxray" || die "Не удалось скачать autoxray ($tag)"
   bash -n "$tmp/autoxray" || die "Скачанный autoxray не прошёл проверку синтаксиса."
   [[ $(sed -n 's/^AX_VERSION="\([0-9.]*\)".*/\1/p' "$tmp/autoxray") == "${tag#v}" ]] \
     || die "Версия скачанного autoxray не соответствует релизу $tag."
@@ -6030,11 +6056,11 @@ cmd_self_update() { (
       || die "Неизвестный путь в релизе $tag: $f."
     assets+=("$f")
     mkdir -p "$tmp/$(dirname "$f")" || die 'Не удалось подготовить временный каталог обновления.'
-    "$CURL" -fsSL --max-time 30 "$raw/$f" -o "$tmp/$f" || die "Не удалось скачать $f ($tag)"
+    gh_curl "$raw/$f" --max-time 30 -o "$tmp/$f" || die "Не удалось скачать $f ($tag)"
   done
   # Файлы релиза сверяются с контрольными суммами, опубликованными вместе с ним (FILES.sha256). Релизы до 3.13 их не имеют.
   local sums sums_url="${AX_SUMS_BASE:-https://github.com/$AX_REPO/releases/download}/$tag/FILES.sha256"
-  if sums=$("$CURL" -fsSL --max-time 30 "$sums_url" 2>/dev/null) && [[ -n $sums ]]; then
+  if sums=$(gh_curl "$sums_url" --max-time 30 2>/dev/null) && [[ -n $sums ]]; then
     for f in "${files[@]}"; do
       hash=$(release_file_sum "$sums" "$f") || die "Манифест релиза не содержит единственную корректную сумму $f."
       release_file_matches "$tmp/$f" "$hash" \
@@ -6208,7 +6234,13 @@ cmd_doctor() {
   [[ -f $TRAFFIC ]] && pass_ "traffic.json существует" || warn_ "traffic.json не найден" "будет создан при первом collect"
 
   echo -e "\n ${BOLD}Сеть (внешняя)${NC}"
-  if "$CURL" -fsS --max-time 5 https://api.github.com >/dev/null 2>&1; then pass_ "api.github.com доступен" ; else warn_ "api.github.com недоступен" "обновления и установка Xray не будут работать"; fi
+  if "$CURL" -fsS --max-time 5 https://api.github.com >/dev/null 2>&1; then
+    pass_ "api.github.com доступен"
+  elif gh_curl "https://raw.githubusercontent.com/$AX_REPO/main/VERSION" --max-time 5 >/dev/null 2>&1; then
+    warn_ "api.github.com недоступен" "обновления работают через зеркало GitHub"
+  else
+    warn_ "api.github.com и зеркала недоступны" "обновления и установка Xray не будут работать"
+  fi
   if [[ $(st '.bot.enabled // false') == true ]]; then
     if "$CURL" -fsS --max-time 5 https://api.telegram.org >/dev/null 2>&1; then pass_ "api.telegram.org доступен" ; else warn_ "api.telegram.org недоступен" "Telegram-бот не будет работать (укажите прокси: autoxray bot proxy)"; fi
   fi
@@ -6336,7 +6368,7 @@ argo_install_bin() {
   url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$arch"
   tmp=$(mktemp) || return 1
   echo -e "${YEL}Скачиваем cloudflared ($arch)...${NC}"
-  if ! "$CURL" -fsSL --max-time 60 "$url" -o "$tmp"; then rm -f "$tmp"; die "Не удалось скачать cloudflared."; fi
+  if ! gh_curl "$url" --max-time 60 -o "$tmp"; then rm -f "$tmp"; die "Не удалось скачать cloudflared."; fi
   chmod 755 "$tmp"
   "$tmp" --version >/dev/null 2>&1 || { rm -f "$tmp"; die "Скачанный cloudflared не запускается."; }
   mv -f "$tmp" /usr/local/bin/cloudflared
@@ -7067,7 +7099,7 @@ bot_update_original_is_pristine() {
   local sums expected url file installed
   [[ ! -L $TPL_DIR && ! -L $TPL_DIR/telegram ]] || return 1
   url="${AX_SUMS_BASE:-https://github.com/$AX_REPO/releases/download}/v$AX_VERSION/FILES.sha256"
-  sums=$("$CURL" -fsSL --max-time 20 "$url" 2>/dev/null) || return 1
+  sums=$(gh_curl "$url" --max-time 20 2>/dev/null) || return 1
   for file in "${RELEASE_FILES[@]}"; do
     installed=$(release_destination "$file") || return 1
     expected=$(release_file_sum "$sums" "$file") || return 1
@@ -7855,7 +7887,15 @@ cmd_uninstall() {
   ok "✅ autoXRAY удалён."
 }
 
-cmd_render() { need_root; need_state; local rc=0; locked render_all || rc=$?; f2b_sync_web_jails || true; return "$rc"; }
+cmd_render() {
+  need_root; need_state
+  local rc=0
+  locked render_all || rc=$?
+  f2b_sync_web_jails || true
+  [[ -n $(st '.fail2ban.report_token // empty' 2>/dev/null || true) ]] && { f2b_report_build || true; }
+  [[ -n $(st '.dashboard.token // empty' 2>/dev/null || true) ]] && { dash_build || true; }
+  return "$rc"
+}
 
 cmd_init() {
   need_root
