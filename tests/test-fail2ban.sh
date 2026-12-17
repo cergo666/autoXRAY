@@ -452,6 +452,7 @@ f2b_setup_web_jails
 grep -Fq 'maxretry = 5' "$F2B_WEB_JAIL"
 grep -Fq 'maxretry = 1' "$F2B_WEB_JAIL"
 grep -Fq '[autoxray-scanner]' "$F2B_WEB_JAIL"
+grep -Fq 'backend = auto' "$F2B_WEB_JAIL"
 grep -Fq 'favicon\.ico' "$F2B_FILTER_DIR/autoxray-404.conf"
 # Verify failregex matches Fail2ban-stripped log lines (without leading ISO8601 timestamp)
 python3 - "$F2B_FILTER_DIR/autoxray-sni.conf" "$F2B_FILTER_DIR/autoxray-404.conf" "$F2B_FILTER_DIR/autoxray-scanner.conf" <<'PY'

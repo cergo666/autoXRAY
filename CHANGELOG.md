@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+## [3.19.2] — 2026-12-17
+
+### Исправлено
+
+- **Веб-джейлы Fail2ban на Debian 12 / Ubuntu 24.04**: в `[autoxray-404]`, `[autoxray-sni]` и `[autoxray-scanner]` явно задан `backend = auto`, чтобы на системах с глобальным `backend = systemd` в `/etc/fail2ban/jail.conf` Fail2ban читал файлы `/var/log/nginx/autoxray-*.log`, а не пустой `journald`.
+
 ## [3.19.1] — 2026-12-17
 
 ### Исправлено
