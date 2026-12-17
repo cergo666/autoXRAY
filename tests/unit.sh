@@ -200,6 +200,7 @@ cat >"$STATE" <<'JSON'
 JSON
 xcfg=$(render_xray_json "$STATE")
 jq -e '([.outbounds[].tag] | index("block-ads") != null and index("block-spy") != null and index("block-ipcheck") != null)
+  and (.policy.levels["0"].statsUserOnline == true)
   and any(.routing.rules[]; .protocol == ["bittorrent"] and .outboundTag == "warp" and .user == ["u1"])
   and any(.routing.rules[]; .outboundTag == "direct" and .user == ["u1"] and (.domain | index("geosite:category-ads") != null))
   and any(.routing.rules[]; .outboundTag == "warp" and .user == ["u1"] and (.domain == null) and (.protocol == null))' <<<"$xcfg" >/dev/null \
@@ -224,6 +225,22 @@ rn=$(release_notes 3.19.0)
 rns=$(printf 'first line\r\n\r\nsecond line\r\nthird line that is very long\r\n' | release_notes_short 35 10)
 [[ $rns == $'first line\n\nsecond line\nthird line…' ]] \
   && ok_test "release_notes_short: убирает CR и обрезает по лимиту" || fail_test "release_notes_short"
+cat >"$AX_ETC/.latest-releases.json" <<'JSON'
+[
+  {"tag":"3.19.3","body":"### Новое\n- **Фикс**: всё работает"},
+  {"tag":"3.19.2","body":"### Исправлено\n- Старый баг"},
+  {"tag":"3.19.0","body":"### Старое\n- Не должно попасть"}
+]
+JSON
+rn_multi=$(release_notes 3.19.3 --from 3.19.0)
+[[ $rn_multi == *"## v3.19.3"* && $rn_multi == *"## v3.19.2"* && $rn_multi != *"3.19.0"* ]] \
+  && ok_test "release_notes: несколько пропущенных версий из .latest-releases.json" || fail_test "release_notes multi"
+rn_tg=$(printf '### Заголовок\n- **Фича**: `cmd`\n' | release_notes_tg)
+[[ $rn_tg == *'<b>Заголовок</b>'* && $rn_tg == *'• <b>Фича</b>: <code>cmd</code>'* ]] \
+  && ok_test "release_notes_tg: форматирование HTML" || fail_test "release_notes_tg"
+rn_cli=$(printf '### Заголовок\n- **Фича**: `cmd`\n' | release_notes_cli)
+[[ $rn_cli != *'###'* && $rn_cli != *'**'* && $rn_cli == *'Фича'* ]] \
+  && ok_test "release_notes_cli: чистое форматирование для терминала" || fail_test "release_notes_cli"
 rm -rf "$ut_dir"
 
 echo

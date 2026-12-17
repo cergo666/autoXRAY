@@ -439,11 +439,13 @@ printf 'OK: persistent Fail2ban stats, restart resilience, whitelist, /ban, unba
 
 # Web jails (404 + SNI/Host), multi-jail collection, and accurate SSH attempt count
 export AX_F2B_WEB_JAIL="$FIXTURE/92-autoxray-web.local"
+export AX_F2B_SSHD_JAIL="$FIXTURE/90-autoxray-sshd.local"
 export AX_F2B_FILTER_DIR="$FIXTURE/filter.d"
 export AX_F2B_404_LOG="$FIXTURE/autoxray-404.log"
 export AX_F2B_SNI_LOG="$FIXTURE/autoxray-sni.log"
 export AX_F2B_SCAN_LOG="$FIXTURE/autoxray-scanner.log"
 export F2B_WEB_JAIL="$AX_F2B_WEB_JAIL"
+export F2B_SSHD_JAIL="$AX_F2B_SSHD_JAIL"
 export F2B_FILTER_DIR="$AX_F2B_FILTER_DIR"
 export F2B_404_LOG="$AX_F2B_404_LOG"
 export F2B_SNI_LOG="$AX_F2B_SNI_LOG"
@@ -505,6 +507,11 @@ grep -Fq 'Shadowserver' "$TG_DOC"
 printf '[autoxray-404]\nenabled = true\n' >"$F2B_WEB_JAIL"
 f2b_sync_web_jails
 grep -Fq '[autoxray-scanner]' "$F2B_WEB_JAIL"
+grep -Fq 'bantime = 24h' "$F2B_SSHD_JAIL"
+printf '{"first":{"198.51.100.99":{"last":9999999999}}}\n' >"$IPS"
+jq '.users = [{"name":"first","uuid":"u","hy2":"p","enabled":true,"limit":0,"expire":0}]' "$STATE" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+f2b_autowhitelist_first_user
+grep -Fxq '198.51.100.99' "$FIXTURE/ignoreips"
 f2b_disable_web_jails
 [[ ! -e $F2B_WEB_JAIL ]]
-printf 'OK: web jails (404 + SNI + scanner + PTR + auto-sync), multi-jail enrichment, and HTML report\n'
+printf 'OK: web jails (404 + SNI + scanner + PTR + auto-sync + first-user whitelist), multi-jail enrichment, and HTML report\n'

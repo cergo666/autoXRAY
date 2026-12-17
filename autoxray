@@ -9,7 +9,7 @@ set -uo pipefail
 # bash >= 5.2: '&' в замене ${var//a/b} — спецсимвол; ссылки содержат '&'
 shopt -u patsub_replacement 2>/dev/null || true
 
-AX_VERSION="3.19.2"
+AX_VERSION="3.19.3"
 AX_REPO="cergo666/autoXRAY"
 XRAY_TESTED="v26.10.31"          # версия ядра, с которой этот релиз проверен тестами
 XRAY_RULES_MIN="v26.10.31"       # Freedom finalRules проверяет фактический адрес соединения
@@ -72,16 +72,27 @@ ver_gt() {
 # Последний релиз autoXRAY. Кэш /etc/autoxray/.latest обновляет cron (collect раз в 12 часов);
 # интерактивный запуск ходит в сеть только если кэша ещё нет (таймаут 3 с).
 latest_ax() { # [force|refresh]
-  local cache="$AX_ETC/.latest" notes="$AX_ETC/.latest-notes" mtime age resp tag body tmp
+  local cache="$AX_ETC/.latest" notes="$AX_ETC/.latest-notes" rels="$AX_ETC/.latest-releases.json" mtime age resp list_json tag body tmp
   mtime=$(stat -c %Y "$cache" 2>/dev/null) || mtime=0
   age=$(( $(date +%s) - mtime ))
   if [[ ${1:-} == refresh || ${1:-} == force && $age -gt 43200 || ! -f $cache ]]; then
-    resp=$("$CURL" -fsS --max-time 3 "$API/repos/$AX_REPO/releases/latest" 2>/dev/null) || resp=''
-    tag=$(jq -r '.tag_name // empty' <<<"$resp" 2>/dev/null) || tag=''
-    if [[ -n $tag ]]; then
+    resp=$("$CURL" -fsS --max-time 4 "$API/repos/$AX_REPO/releases?per_page=10" 2>/dev/null) || resp=''
+    list_json=$(jq -c '[.[]? | select((.draft // false) == false and (.prerelease // false) == false) | {tag: (.tag_name // "" | ltrimstr("v")), body: ((.body // "") | gsub("\r"; ""))}] | map(select(.tag != "")) | .[:10]' <<<"$resp" 2>/dev/null || true)
+    if [[ -n $list_json && $list_json != "[]" ]]; then
+      tag=$(jq -r '.[0].tag // empty' <<<"$list_json" 2>/dev/null) || tag=''
+      body=$(jq -r '.[0].body // empty' <<<"$list_json" 2>/dev/null) || body=''
+    else
+      list_json=''
+      resp=$("$CURL" -fsS --max-time 3 "$API/repos/$AX_REPO/releases/latest" 2>/dev/null) || resp=''
+      tag=$(jq -r '.tag_name // empty' <<<"$resp" 2>/dev/null) || tag=''
       body=$(jq -r '.body // empty' <<<"$resp" 2>/dev/null | tr -d '\r') || body=''
+    fi
+    if [[ -n $tag ]]; then
       if mkdir -p "$AX_ETC" 2>/dev/null && tmp=$(mktemp "$cache.XXXXXX" 2>/dev/null); then
         { printf '%s\n' "${tag#v}" >"$tmp" && mv -f "$tmp" "$cache"; } 2>/dev/null || rm -f "$tmp"
+      fi
+      if [[ -n $list_json ]] && mkdir -p "$AX_ETC" 2>/dev/null && tmp=$(mktemp "$rels.XXXXXX" 2>/dev/null); then
+        { printf '%s\n' "$list_json" >"$tmp" && mv -f "$tmp" "$rels"; } 2>/dev/null || rm -f "$tmp"
       fi
       if [[ -n $body ]] && mkdir -p "$AX_ETC" 2>/dev/null && tmp=$(mktemp "$notes.XXXXXX" 2>/dev/null); then
         { printf '%s\n' "$body" >"$tmp" && mv -f "$tmp" "$notes"; } 2>/dev/null || rm -f "$tmp"
@@ -95,17 +106,127 @@ latest_ax() { # [force|refresh]
   cat "$cache" 2>/dev/null
 }
 
-release_notes() { # <version> [--fetch]
-  local ver=${1#v} fetch=${2:-}
+release_notes_from_json() { # <json> <target_ver> <from_ver>
+  local json=$1 target=${2#v} from=${3#v}
+  local lines="" count=0 t b
+  while IFS=$'\t' read -r t b; do
+    [[ -n $t ]] || continue
+    [[ $t == "$target" ]] || ver_gt "$target" "$t" || continue
+    [[ -z $from ]] || ver_gt "$t" "$from" || continue
+    b=${b//\\n/$'\n'}
+    b=${b//\\t/  }
+    [[ -n $b ]] || continue
+    count=$((count + 1))
+    if (( count > 1 )); then
+      lines+=$'\n\n'"## v$t"$'\n'"$b"
+    else
+      lines="## v$t"$'\n'"$b"
+    fi
+    (( count >= 5 )) && break
+  done < <(jq -r '.[] | [.tag, (.body | gsub("\r"; "") | gsub("\n"; "\\n") | gsub("\t"; "  "))] | @tsv' <<<"$json" 2>/dev/null)
+  if (( count == 1 )) && [[ $lines == "## v"*$'\n'* ]]; then
+    lines=${lines#*$'\n'}
+  fi
+  [[ -n $lines ]] && printf '%s\n' "$lines"
+}
+
+release_notes() { # <target_ver> [--from <cur_ver>] [--fetch]
+  local ver=${1#v} from=$AX_VERSION fetch=0
+  shift || true
+  while (($#)); do
+    case $1 in
+      --from) from=${2#v}; shift 2 ;;
+      --fetch) fetch=1; shift ;;
+      *) shift ;;
+    esac
+  done
   [[ -n $ver ]] || return 0
+  local out=""
+  if [[ -r $AX_ETC/.latest-releases.json ]]; then
+    out=$(release_notes_from_json "$(cat "$AX_ETC/.latest-releases.json" 2>/dev/null)" "$ver" "$from" || true)
+    if [[ -n $out ]]; then printf '%s\n' "$out"; return 0; fi
+  fi
   if [[ -r $AX_ETC/.latest && -r $AX_ETC/.latest-notes && $(cat "$AX_ETC/.latest" 2>/dev/null) == "$ver" ]]; then
     tr -d '\r' <"$AX_ETC/.latest-notes" 2>/dev/null
     return 0
   fi
-  if [[ $fetch == --fetch && $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  if [[ $fetch == 1 && $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    local resp list_json
+    resp=$("$CURL" -fsS --max-time 5 "$API/repos/$AX_REPO/releases?per_page=10" 2>/dev/null) || resp=''
+    list_json=$(jq -c '[.[]? | select((.draft // false) == false and (.prerelease // false) == false) | {tag: (.tag_name // "" | ltrimstr("v")), body: ((.body // "") | gsub("\r"; ""))}] | map(select(.tag != "")) | .[:10]' <<<"$resp" 2>/dev/null || true)
+    if [[ -n $list_json && $list_json != "[]" ]]; then
+      out=$(release_notes_from_json "$list_json" "$ver" "$from" || true)
+      if [[ -n $out ]]; then printf '%s\n' "$out"; return 0; fi
+    fi
     "$CURL" -fsS --max-time 5 "$API/repos/$AX_REPO/releases/tags/v$ver" 2>/dev/null \
       | jq -r '.body // empty' 2>/dev/null | tr -d '\r' || true
   fi
+}
+
+release_notes_cli() { # reads markdown on stdin -> pretty wrapped ANSI lines
+  local cols=84
+  if command -v tput >/dev/null 2>&1; then
+    cols=$(tput cols 2>/dev/null || echo 84)
+    [[ $cols =~ ^[0-9]+$ ]] || cols=84
+    (( cols < 60 )) && cols=60
+    (( cols > 100 )) && cols=100
+  fi
+  python3 -c '
+import re, sys, textwrap
+
+width = int(sys.argv[1])
+B, C, M, N = "\033[1m", "\033[1;36m", "\033[1;35m", "\033[0m"
+
+def fmt_inline(s):
+    s = re.sub(r"\*\*([^*]+)\*\*", lambda m: f"{B}{m.group(1)}{N}", s)
+    s = re.sub(r"`([^`]+)`", lambda m: f"{C}{m.group(1)}{N}", s)
+    return s
+
+for raw in sys.stdin:
+    line = raw.rstrip("\r\n")
+    s = line.strip()
+    if not s:
+        print()
+        continue
+    if s.startswith("## "):
+        print(f" {M}▸ {s[3:].strip()}{N}")
+        continue
+    if s.startswith("### "):
+        print(f" {C}{s[4:].strip()}{N}")
+        continue
+    if s.startswith("- ") or s.startswith("* "):
+        body = s[2:].strip()
+        wrapped = textwrap.wrap(body, width=max(40, width - 4), break_long_words=False, break_on_hyphens=False) or [body]
+        for i, w in enumerate(wrapped):
+            prefix = f"  {C}•{N} " if i == 0 else "    "
+            print(prefix + fmt_inline(w))
+        continue
+    for w in (textwrap.wrap(s, width=max(40, width - 2), break_long_words=False, break_on_hyphens=False) or [s]):
+        print("  " + fmt_inline(w))
+' "$cols"
+}
+
+release_notes_tg() { # reads markdown on stdin -> clean Telegram/HTML
+  python3 -c '
+import html, re, sys
+
+for raw in sys.stdin:
+    s = raw.rstrip("\r\n").strip()
+    if not s:
+        print()
+        continue
+    esc = html.escape(s, quote=False)
+    esc = re.sub(r"\*\*([^*]+)\*\*", r"<b>\1</b>", esc)
+    esc = re.sub(r"`([^`]+)`", r"<code>\1</code>", esc)
+    if esc.startswith("## "):
+        print(f"<b>▸ {esc[3:].strip()}</b>")
+    elif esc.startswith("### "):
+        print(f"<b>{esc[4:].strip()}</b>")
+    elif esc.startswith("- ") or esc.startswith("* "):
+        print(f"• {esc[2:].strip()}")
+    else:
+        print(esc)
+'
 }
 
 release_notes_short() { # [max_chars] [max_lines]
@@ -247,7 +368,7 @@ $s[0] as $S
     log: {dnsLog: debug_on($S), access: "/var/log/xray/access.log", error: "/var/log/xray/error.log", loglevel: (if debug_on($S) then "debug" elif has_report($S) then "info" elif has_ip_limit($S) then "warning" else "none" end)},
     stats: {},
     api: {tag: "api", services: ["StatsService"]},
-    policy: {levels: {"0": {statsUserUplink: true, statsUserDownlink: true}}},
+    policy: {levels: {"0": {statsUserUplink: true, statsUserDownlink: true, statsUserOnline: true}}},
     dns: {
       servers: ["https+local://8.8.4.4/dns-query", "https+local://8.8.8.8/dns-query", "https+local://1.1.1.1/dns-query", "localhost"],
       queryStrategy: "UseIPv4"
@@ -412,7 +533,7 @@ $s[0] as $S
     log: {dnsLog: debug_on($S), access: "/var/log/xray/access.log", error: "/var/log/xray/error.log", loglevel: (if debug_on($S) then "debug" elif has_report($S) then "info" else "warning" end)},
     stats: {},
     api: {tag: "api", services: ["StatsService"]},
-    policy: {levels: {"0": {statsUserUplink: true, statsUserDownlink: true}}},
+    policy: {levels: {"0": {statsUserUplink: true, statsUserDownlink: true, statsUserOnline: true}}},
     burstObservatory: {
       pingConfig: {timeout: "3s", interval: "40s", sampling: 1, destination: "https://www.gstatic.com/generate_204", connectivity: ""},
       subjectSelector: ["proxy"]
@@ -2339,6 +2460,7 @@ cmd_setup_fail2ban() {
 }
 
 F2B_STATS="${AX_F2B_STATS:-$AX_ETC/fail2ban-stats.json}"
+F2B_SSHD_JAIL="${AX_F2B_SSHD_JAIL:-/etc/fail2ban/jail.d/90-autoxray-sshd.local}"
 F2B_IGNORE_FILE="${AX_F2B_IGNORE_FILE:-/etc/fail2ban/jail.d/91-autoxray-ignoreip.local}"
 F2B_WEB_JAIL="${AX_F2B_WEB_JAIL:-/etc/fail2ban/jail.d/92-autoxray-web.local}"
 F2B_FILTER_DIR="${AX_F2B_FILTER_DIR:-/etc/fail2ban/filter.d}"
@@ -2435,10 +2557,33 @@ f2b_disable_web_jails() {
 
 f2b_sync_web_jails() {
   [[ -f $STATE ]] || return 0
-  [[ $(st '.fail2ban.web_jails // false' 2>/dev/null) == true || -f $F2B_WEB_JAIL ]] || return 0
   command -v fail2ban-client >/dev/null 2>&1 || return 0
   f2b_client ping >/dev/null 2>&1 || return 0
-  f2b_setup_web_jails || warn "Не удалось обновить веб-джейлы Fail2ban (выполните: autoxray fail2ban web on)"
+  local need_reload=0 ports want tmp
+  ports=$(f2b_ssh_ports 2>/dev/null || true)
+  [[ -n $ports ]] || ports=22
+  want=$(f2b_jail_config "$ports")
+  if [[ ! -f $F2B_SSHD_JAIL ]] || [[ $(cat "$F2B_SSHD_JAIL" 2>/dev/null) != "$want" ]]; then
+    warn "Fail2ban: перезаписываю политику SSH ($F2B_SSHD_JAIL): port=$ports, maxretry=3, bantime=24h с инкрементом до 30d"
+    mkdir -p -- "${F2B_SSHD_JAIL%/*}" 2>/dev/null || true
+    if tmp=$(mktemp -- "${F2B_SSHD_JAIL%/*}/.autoxray-sshd.XXXXXX" 2>/dev/null); then
+      if ( umask 022; printf '%s\n' "$want" >"$tmp" ) && mv -fT -- "$tmp" "$F2B_SSHD_JAIL"; then
+        need_reload=1
+      else
+        rm -f -- "$tmp"
+      fi
+    fi
+  fi
+  if [[ $(st '.fail2ban.web_jails // false' 2>/dev/null) == true || -f $F2B_WEB_JAIL ]]; then
+    warn "Fail2ban: обновляю веб-джейлы ($F2B_WEB_JAIL): autoxray-404, autoxray-sni, autoxray-scanner"
+    if f2b_setup_web_jails; then
+      need_reload=0
+    else
+      warn "Не удалось обновить веб-джейлы Fail2ban (выполните: autoxray fail2ban web on)"
+    fi
+  fi
+  (( need_reload == 1 )) && { f2b_client reload >/dev/null 2>&1 || true; }
+  return 0
 }
 
 f2b_valid_ignore_target() {
@@ -2492,6 +2637,12 @@ f2b_ignore_add() {
   target=${1:-}
   norm=$(f2b_valid_ignore_target "$target") || return 2
   f2b_client set sshd addignoreip "$norm" >/dev/null || return 1
+  if [[ -f $F2B_WEB_JAIL ]]; then
+    local wj
+    for wj in autoxray-404 autoxray-sni autoxray-scanner; do
+      f2b_client set "$wj" addignoreip "$norm" >/dev/null 2>&1 || true
+    done
+  fi
   mapfile -t ign_list < <(f2b_ignore_list 2>/dev/null || true)
   ign_list+=("$norm")
   f2b_ignore_write_file "${ign_list[@]}" || return 1
@@ -2816,8 +2967,37 @@ PY
   done <<<"$matches"
 }
 
+f2b_autowhitelist_first_user() {
+  [[ -f $STATE ]] || return 0
+  local first_user ign_cur ign_cnt ip cand=""
+  first_user=$(jq -r '.users[0].name // empty' "$STATE" 2>/dev/null || true)
+  [[ -n $first_user ]] || return 0
+  if command -v xray >/dev/null 2>&1; then
+    cand+=$(xray api statsonlineiplist -s "$API_ADDR" -email "$first_user" 2>/dev/null | jq -r '.ips // {} | keys[]' 2>/dev/null || true)
+    cand+=$'\n'
+  fi
+  if [[ -s $IPS ]]; then
+    cand+=$(jq -r --arg u "$first_user" '.[$u] // {} | keys[]' "$IPS" 2>/dev/null || true)
+  fi
+  [[ -n ${cand//$'\n'/} ]] || return 0
+  ign_cur=$(f2b_ignore_list 2>/dev/null || true)
+  ign_cnt=$(grep -c . <<<"$ign_cur" 2>/dev/null || echo 0)
+  while IFS= read -r ip; do
+    [[ -n $ip ]] || continue
+    priv_ip "$ip" && continue
+    grep -Fxq -- "$ip" <<<"$ign_cur" && continue
+    (( ign_cnt >= 60 )) && break
+    if f2b_ignore_add "$ip" "auto:$first_user" >/dev/null 2>&1; then
+      ign_cur+=$'\n'"$ip"
+      ign_cnt=$((ign_cnt + 1))
+    fi
+  done < <(printf '%s\n' "$cand" | sort -u)
+  return 0
+}
+
 f2b_stats_collect() {
   command -v fail2ban-client >/dev/null 2>&1 || return 0
+  f2b_autowhitelist_first_user || true
   local status banned counters active_json today cutoff ts tmp first_run=0 msg interval_min last_ntf pending_cnt enrich='{}' jail_map='{}'
   local -a counts=() _f2b_enrich_list=()
   status=$(f2b_client status sshd 2>/dev/null) || return 0
@@ -3429,6 +3609,7 @@ ipinfo_fetch() {
     fi
   fi
   ptr=$(dig +short +time=2 +tries=1 -x "$ip" 2>/dev/null | head -n1); ptr=${ptr%.}
+  [[ $ptr =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] || ptr=""
   [[ $asn =~ ^[0-9]+$ ]] || asn=""; [[ $cc =~ ^[A-Z][A-Z]$ ]] || cc=""
   printf '%s\t%s\t%s\t%s\n' "$cc" "$asn" "$(tr -cd 'A-Za-z0-9 ._&-' <<<"$asname" | head -c 40)" "$(tr -cd 'A-Za-z0-9.-' <<<"$ptr" | tr 'A-Z' 'a-z' | head -c 80)"
 }
@@ -3725,8 +3906,8 @@ bot_watch() {
   if [[ -n $latest && $(cat "$AX_ETC/.notified-version" 2>/dev/null) != "$latest" ]]; then
     printf '%s\n' "$latest" >"$AX_ETC/.notified-version"
     local notes msg="🆕 Доступна версия autoXRAY <b>$latest</b> (у вас $AX_VERSION)."
-    notes=$(release_notes "$latest" | release_notes_short 1200 18 || true)
-    [[ -n $notes ]] && msg+=$'\n\n<b>Что нового:</b>\n'"$(html_esc <<<"$notes")"
+    notes=$(release_notes "$latest" --from "$AX_VERSION" | release_notes_short 1400 22 | release_notes_tg || true)
+    [[ -n $notes ]] && msg+=$'\n\n<b>Что нового:</b>\n'"$notes"
     bot_notify "$msg" "$(bot_update_notice_kb "$latest")"
   fi
   if [[ $(st '.bot.backup_weekly // false') == true && -s $BACKUP_PASS_FILE ]] \
@@ -5029,15 +5210,18 @@ sys_metrics_json() {
 }
 
 xray_online_users() {
-  local raw=""
-  if command -v xray >/dev/null 2>&1; then
-    raw=$(xray api statsonline -s "$API_ADDR" 2>/dev/null || true)
-    if [[ -n $raw ]] && jq -e '.stat | length > 0' <<<"$raw" >/dev/null 2>&1; then
-      jq -r '.stat[] | select((.value | tonumber? // 0) > 0) | .name | split(">>>")[1] // empty' <<<"$raw" | sort -u
-      return 0
-    fi
+  local u raw="" checked=0
+  if command -v xray >/dev/null 2>&1 && [[ -f $STATE ]]; then
+    for u in $(active_names 2>/dev/null); do
+      checked=1
+      raw=$(xray api statsonline -s "$API_ADDR" -email "$u" 2>/dev/null || true)
+      if [[ -n $raw ]] && jq -e '((.stat.value // 0) | tonumber? // 0) > 0' <<<"$raw" >/dev/null 2>&1; then
+        printf '%s\n' "$u"
+      fi
+    done
+    (( checked )) && return 0
   fi
-  [[ -s $IPS ]] && jq -r --argjson now "$(now)" 'to_entries[] | select([.value[] | select(.last >= ($now - 600))] | length > 0) | .key' "$IPS" 2>/dev/null | sort -u || true
+  return 0
 }
 
 dash_token() {
@@ -5087,12 +5271,19 @@ dash_build() {
       report_url: (if (.report == true and (.report_token // "") != "") then ("/r/" + .report_token + "/") else "" end)
     }]')
   f2b_sum=$(f2b_stats_summary 7)
-  local f2b_tok rep_tok argo_host is_warp_on f2b_web
+  local f2b_tok rep_tok argo_host is_warp_on f2b_web latest_ver upd_html="" upd_notes=""
   f2b_tok=$(st '.fail2ban.report_token // empty' 2>/dev/null || true)
   rep_tok=$(st '.reports.token // empty' 2>/dev/null || true)
   argo_host=$(st '.argo.host // empty' 2>/dev/null || true)
   is_warp_on=$(st '.warp.enabled // false' 2>/dev/null || echo false)
   [[ -f $F2B_WEB_JAIL ]] && f2b_web=true || f2b_web=false
+  latest_ver=$(latest_ax 2>/dev/null || true)
+  if ver_gt "$latest_ver" "$AX_VERSION"; then
+    upd_notes=$(release_notes "$latest_ver" --from "$AX_VERSION" | release_notes_short 3000 45 | release_notes_tg || true)
+    upd_html="<section class=\"card upd-card\"><div class=\"upd-head\"><div><h2>🆕 Доступно обновление autoXRAY v$(html_esc <<<"$latest_ver") <span class=\"muted\">(установлена v$(html_esc <<<"$AX_VERSION"))</span></h2></div><div class=\"upd-actions\"><button class=\"btn-copy\" data-copy-cmd=\"sudo autoxray self-update\">📋 Копировать команду</button><a class=\"btn-link\" href=\"https://github.com/$AX_REPO/releases/tag/v$(html_esc <<<"$latest_ver")\" target=\"_blank\" rel=\"noopener\">Релиз на GitHub ↗</a></div></div>"
+    [[ -n $upd_notes ]] && upd_html+="<div class=\"upd-notes\">$upd_notes</div>"
+    upd_html+="<div class=\"upd-hint muted\">Обновите через SSH: <code>sudo autoxray self-update</code> или в Telegram-боте командой <code>/update</code></div></section>"
+  fi
   data=$(jq -nc --argjson sys "$sys" --argjson users "$users_json" --argjson svcs "$svcs_json" --argjson f2b "$f2b_sum" \
     --arg cert "$cert_days" --arg argo "$argo_host" --argjson warp "$is_warp_on" --argjson f2bw "$f2b_web" \
     '{sys: $sys, users: $users, svcs: $svcs, f2b: $f2b, cert_days: $cert, argo: $argo, warp: $warp, f2b_web: $f2bw}')
@@ -5132,6 +5323,7 @@ dash_build() {
   out=${out//'{{UPTIME}}'/"$(jq -r .uptime <<<"$sys")"}
   out=${out//'{{GENERATED}}'/"$(date '+%F %T')"}
   out=${out//'{{LINKS}}'/"$links_html"}
+  out=${out//'{{S_UPDATE}}'/"$upd_html"}
   out=${out//'{{S_KPI}}'/"$kpi_html"}
   out=${out//'{{S_SVCS}}'/"$svcs_html"}
   out=${out//'{{S_USERS}}'/"$users_html"}
@@ -5815,10 +6007,10 @@ cmd_self_update() { (
   [[ $tag == v* ]] || tag="v$tag"
   [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Версия вида vX.Y.Z"
   [[ ${tag#v} == "$AX_VERSION" ]] && { ok "Уже установлена версия $AX_VERSION."; return 0; }
-  local notes; notes=$(release_notes "$tag" --fetch | release_notes_short 2500 35 || true)
+  local notes; notes=$(release_notes "$tag" --from "$AX_VERSION" --fetch | release_notes_short 3000 45 || true)
   if [[ -n $notes ]]; then
     section "📋 Что нового в $tag"
-    while IFS= read -r l; do echo -e "  ${DIM}$l${NC}"; done <<<"$notes"
+    release_notes_cli <<<"$notes"
     echo
   fi
   raw="${AX_RAW_BASE:-https://raw.githubusercontent.com/$AX_REPO}/$tag"
@@ -6832,9 +7024,9 @@ bot_update_prompt() { # chat version
     return 1
   fi
   local notes=""
-  notes=$(release_notes "$latest" | release_notes_short 1400 22 || true)
+  notes=$(release_notes "$latest" --from "$AX_VERSION" | release_notes_short 1800 28 | release_notes_tg || true)
   if [[ -n $notes ]]; then
-    message=$(printf '⬆️ <b>Обновление autoXRAY</b>\n\nТекущая: <b>%s</b>\nНовая: <b>%s</b>\n\n<b>Что нового в %s:</b>\n%s\n<a href="https://github.com/%s/releases/tag/v%s">Полный список изменений</a>\n\nСистема создаст снимок, проверит SHA256 и выполнит selfcheck. При ошибке установки предусмотрен откат. Проверьте совместимость сторонних модулей.\n\nПодтвердить обновление?' "$AX_VERSION" "$latest" "$latest" "$(html_esc <<<"$notes")" "$AX_REPO" "$latest")
+    message=$(printf '⬆️ <b>Обновление autoXRAY</b>\n\nТекущая: <b>%s</b>\nНовая: <b>%s</b>\n\n<b>Что нового:</b>\n%s\n<a href="https://github.com/%s/releases/tag/v%s">Полный список изменений</a>\n\nСистема создаст снимок, проверит SHA256 и выполнит selfcheck. При ошибке установки предусмотрен откат. Проверьте совместимость сторонних модулей.\n\nПодтвердить обновление?' "$AX_VERSION" "$latest" "$notes" "$AX_REPO" "$latest")
   else
     message=$(printf '⬆️ <b>Обновление autoXRAY</b>\n\nТекущая: <b>%s</b>\nНовая: <b>%s</b>\n\nСистема создаст снимок, проверит SHA256 и выполнит selfcheck. При ошибке установки предусмотрен откат. Проверьте совместимость сторонних модулей.\n\nПодтвердить обновление?' "$AX_VERSION" "$latest")
   fi
@@ -7922,10 +8114,10 @@ menu_update() {
     kv "🔐" "autoxray" "${BOLD}$AX_VERSION${NC} $(ver_gt "$latest" "$AX_VERSION" && echo -e "${GRN}→ доступна $latest${NC}" || echo -e "${DIM}последняя версия${NC}")"
     kv "⚙️ " "Xray" "${BOLD}$(xray_version)${NC} ${DIM}(проверено с релизом: $XRAY_TESTED)${NC}"
     if ver_gt "$latest" "$AX_VERSION"; then
-      local notes; notes=$(release_notes "$latest" | release_notes_short 2000 25 || true)
+      local notes; notes=$(release_notes "$latest" --from "$AX_VERSION" | release_notes_short 2500 35 || true)
       if [[ -n $notes ]]; then
-        echo -e "\n ${BOLD}Что нового в $latest:${NC}"
-        while IFS= read -r l; do echo -e "  ${DIM}$l${NC}"; done <<<"$notes"
+        echo -e "\n ${BOLD}Что нового ($AX_VERSION → $latest):${NC}"
+        release_notes_cli <<<"$notes"
       fi
     fi
     echo

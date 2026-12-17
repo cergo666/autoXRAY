@@ -23,8 +23,18 @@ body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMac
 .chip.on{background:#fff;color:#27304a;font-weight:600}
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px}
 .two>*{min-width:0}
-.search{margin-left:auto;background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:10px;padding:7px 12px;font:inherit;font-size:14px;min-width:220px}
-.search::placeholder{color:rgba(255,255,255,.72)}
+.search{margin-left:auto;background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:10px;padding:7px 12px;font:inherit;font-size:14px;min-width:260px;flex:1;max-width:360px}
+@media(max-width:720px){.search{margin-left:0;width:100%;max-width:none}}
+.search::placeholder{color:rgba(255,255,255,.78)}
+.upd-card{border-color:rgba(76,194,255,.45);background:linear-gradient(135deg,rgba(76,194,255,.08),rgba(124,140,255,.08)),var(--card)}
+.upd-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:10px}
+.upd-head h2{margin-bottom:0}
+.upd-actions{display:flex;gap:8px;flex-wrap:wrap}
+.btn-copy,.btn-link{appearance:none;background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:9px;padding:6px 11px;font:inherit;font-size:12.5px;font-weight:600;text-decoration:none;cursor:pointer}
+.btn-copy:hover,.btn-link:hover{border-color:var(--accent)}
+.upd-notes{background:var(--card2);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:13px;line-height:1.55;white-space:pre-wrap;margin-bottom:8px}
+.upd-notes code{background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:1px 5px;font-size:12px}
+.upd-hint code{background:var(--card2);border:1px solid var(--line);border-radius:5px;padding:1px 6px;font-size:12px}
 .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
 .kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
 .kpi b{display:block;font-size:24px;letter-spacing:-.02em}.kpi span{color:var(--muted);font-size:12px}
@@ -65,9 +75,11 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
       <button class="chip" data-f="active">Активные</button>
       <button class="chip" data-f="online">Онлайн</button>
       <button class="chip" data-f="off">Отключённые</button>
-      <input class="search" id="q" type="search" placeholder="Поиск пользователя, заметки, тега...">
+      <input class="search" id="q" type="search" placeholder="Поиск: имя, заметка, тег...">
     </div>
   </section>
+
+  {{S_UPDATE}}
 
   <div class="cards" id="kpi">{{S_KPI}}</div>
 
@@ -113,7 +125,7 @@ var DATA = {{DATA}};
     $("users").innerHTML=list.length?list.map(function(u){
       var stCls=u.status==="active"?"ok":(u.status==="disabled"?"warn":"bad");
       var stLbl={active:"активен",disabled:"отключён",expired:"срок истёк",limit:"лимит"}[u.status]||u.status;
-      var onl=u.online?' <span class="badge ok">онлайн</span>':'';
+      var onl=u.online?' <span class="badge ok">● онлайн</span>':'';
       var lim=u.limit>0?" / "+hbytes(u.limit):"";
       var pct=u.limit>0?Math.min(100,Math.round(u.used*100/u.limit)):0;
       var bar=u.limit>0?'<div class="utrack"><i style="width:'+pct+'%"></i></div>':"";
@@ -137,8 +149,24 @@ var DATA = {{DATA}};
     b.onclick=function(){
       flt=b.dataset.f;
       document.querySelectorAll("[data-f]").forEach(function(x){x.classList.toggle("on",x===b)});
-      render();
+      document.addEventListener("click",function(e){
+    var b=e.target.closest("[data-copy-cmd]");
+    if(!b)return;
+    var cmd=b.dataset.copyCmd;
+    if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(cmd);
+    else{var t=document.createElement("textarea");t.value=cmd;document.body.appendChild(t);t.select();document.execCommand("copy");t.remove()}
+    var old=b.textContent;b.textContent="✅ Скопировано";setTimeout(function(){b.textContent=old},1500);
+  });
+  render();
     };
+  });
+  document.addEventListener("click",function(e){
+    var b=e.target.closest("[data-copy-cmd]");
+    if(!b)return;
+    var cmd=b.dataset.copyCmd;
+    if(navigator.clipboard&&window.isSecureContext)navigator.clipboard.writeText(cmd);
+    else{var t=document.createElement("textarea");t.value=cmd;document.body.appendChild(t);t.select();document.execCommand("copy");t.remove()}
+    var old=b.textContent;b.textContent="✅ Скопировано";setTimeout(function(){b.textContent=old},1500);
   });
   render();
 })();
