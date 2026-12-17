@@ -9,7 +9,7 @@ set -uo pipefail
 # bash >= 5.2: '&' в замене ${var//a/b} — спецсимвол; ссылки содержат '&'
 shopt -u patsub_replacement 2>/dev/null || true
 
-AX_VERSION="3.19.0"
+AX_VERSION="3.19.1"
 AX_REPO="cergo666/autoXRAY"
 XRAY_TESTED="v26.10.31"          # версия ядра, с которой этот релиз проверен тестами
 XRAY_RULES_MIN="v26.10.31"       # Freedom finalRules проверяет фактический адрес соединения
@@ -2428,6 +2428,14 @@ f2b_disable_web_jails() {
   command -v fail2ban-client >/dev/null 2>&1 && f2b_client reload >/dev/null 2>&1 || true
   [[ -f $STATE ]] && st_edit '.fail2ban.web_jails = false'
   return 0
+}
+
+f2b_sync_web_jails() {
+  [[ -f $STATE ]] || return 0
+  [[ $(st '.fail2ban.web_jails // false' 2>/dev/null) == true || -f $F2B_WEB_JAIL ]] || return 0
+  command -v fail2ban-client >/dev/null 2>&1 || return 0
+  f2b_client ping >/dev/null 2>&1 || return 0
+  f2b_setup_web_jails || warn "Не удалось обновить веб-джейлы Fail2ban (выполните: autoxray fail2ban web on)"
 }
 
 f2b_valid_ignore_target() {
@@ -7652,7 +7660,7 @@ cmd_uninstall() {
   ok "✅ autoXRAY удалён."
 }
 
-cmd_render() { need_root; need_state; locked render_all; }
+cmd_render() { need_root; need_state; local rc=0; locked render_all || rc=$?; f2b_sync_web_jails || true; return "$rc"; }
 
 cmd_init() {
   need_root

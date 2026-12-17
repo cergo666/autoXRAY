@@ -50,6 +50,9 @@ case $* in
   'status autoxray-scanner')
     [[ -e active && -f ${AX_F2B_WEB_JAIL:-/dev/null} ]] || exit 1
     printf 'Status for the jail: autoxray-scanner\n  Currently failed: 0\n  Total failed: 1\n  Currently banned: 1\n  Total banned: 1\n' ;;
+  'ping')
+    [[ -e active ]] || exit 1
+    printf 'Server replied: pong\n' ;;
   'get autoxray-404 banip') [[ -f bans-404 ]] && tr '\n' ' ' <bans-404 || true ;;
   'get autoxray-sni banip') [[ -f bans-sni ]] && tr '\n' ' ' <bans-sni || true ;;
   'get autoxray-scanner banip') [[ -f bans-scan ]] && tr '\n' ' ' <bans-scan || true ;;
@@ -498,6 +501,9 @@ grep -Fq 'evil.scanner.com' "$TG_DOC"
 grep -Fq 'Go-http-client/2.0' "$TG_DOC"
 grep -Fq 'GenomeCrawlerd' "$TG_DOC"
 grep -Fq 'Shadowserver' "$TG_DOC"
+printf '[autoxray-404]\nenabled = true\n' >"$F2B_WEB_JAIL"
+f2b_sync_web_jails
+grep -Fq '[autoxray-scanner]' "$F2B_WEB_JAIL"
 f2b_disable_web_jails
 [[ ! -e $F2B_WEB_JAIL ]]
-printf 'OK: web jails (404 + SNI + scanner + PTR), multi-jail enrichment, and HTML report\n'
+printf 'OK: web jails (404 + SNI + scanner + PTR + auto-sync), multi-jail enrichment, and HTML report\n'
