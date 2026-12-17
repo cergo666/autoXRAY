@@ -9,7 +9,7 @@ set -uo pipefail
 # bash >= 5.2: '&' в замене ${var//a/b} — спецсимвол; ссылки содержат '&'
 shopt -u patsub_replacement 2>/dev/null || true
 
-AX_VERSION="3.19.3"
+AX_VERSION="3.19.4"
 AX_REPO="cergo666/autoXRAY"
 XRAY_TESTED="v26.10.31"          # версия ядра, с которой этот релиз проверен тестами
 XRAY_RULES_MIN="v26.10.31"       # Freedom finalRules проверяет фактический адрес соединения
@@ -3765,7 +3765,7 @@ report_build_all() {
   local u d keep=" "
   while read -r u; do [[ -n $u ]] && { report_build "$u"; keep+="$(report_user_token "$u") "; }; done < <(report_users)
   report_build_index
-  keep+="$(st '.reports.token // empty') "
+  keep+="$(st '.reports.token // empty') $(st '.fail2ban.report_token // empty') $(st '.dashboard.token // empty') "
   # страницы пользователей с выключенным отчётом и устаревшие папки не отдаются
   for d in "$REPORT_WEB"/*/; do
     [[ -d $d ]] || continue

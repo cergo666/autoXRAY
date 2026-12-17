@@ -241,6 +241,11 @@ rn_tg=$(printf '### Заголовок\n- **Фича**: `cmd`\n' | release_notes
 rn_cli=$(printf '### Заголовок\n- **Фича**: `cmd`\n' | release_notes_cli)
 [[ $rn_cli != *'###'* && $rn_cli != *'**'* && $rn_cli == *'Фича'* ]] \
   && ok_test "release_notes_cli: чистое форматирование для терминала" || fail_test "release_notes_cli"
+jq '.fail2ban.report_token = "f2btok123456789012345" | .dashboard.token = "dashtok12345678901234" | .reports.token = "reptok123456789012345"' "$STATE" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+mkdir -p "$REPORT_WEB/f2btok123456789012345" "$REPORT_WEB/dashtok12345678901234" "$REPORT_WEB/stale123456789012345"
+report_build_all >/dev/null
+[[ -d $REPORT_WEB/f2btok123456789012345 && -d $REPORT_WEB/dashtok12345678901234 && ! -d $REPORT_WEB/stale123456789012345 ]] \
+  && ok_test "report_build_all: сохраняет каталоги Fail2ban и дашборда" || fail_test "report_build_all keep"
 rm -rf "$ut_dir"
 
 echo
