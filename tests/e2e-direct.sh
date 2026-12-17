@@ -899,26 +899,26 @@ autoxray bot run >/tmp/bot-run.out 2>&1 & BOT=$!
 qn=0
 tgmsg() { qn=$((qn + 1)); jq -nc --argjson i $qn --argjson f "$1" --arg t "$2" '{update_id: $i, message: {message_id: $i, from: {id: $f, first_name: "T"}, chat: {id: $f, type: "private"}, text: $t}}' >> "$TG/queue.jsonl"; }
 tgcb() { qn=$((qn + 1)); jq -nc --argjson i $qn --argjson f "$1" --arg d "$2" '{update_id: $i, callback_query: {id: ("cb" + ($i | tostring)), from: {id: $f}, message: {message_id: 7, chat: {id: $f, type: "private"}}, data: $d}}' >> "$TG/queue.jsonl"; }
-sent_has() { for _ in $(seq 1 30); do jq -e --arg p "$1" 'select((.payload.text // "") | test($p))' "$TG/sent.jsonl" >/dev/null 2>&1 && return 0; sleep 0.5; done; return 1; }
+sent_has() { for _ in $(seq 1 150); do jq -e --arg p "$1" 'select((.payload.text // "") | test($p))' "$TG/sent.jsonl" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 # tg_sync — дождаться, пока бот обработает всё отправленное: обновления идут по очереди, поэтому ответ на /id
 # от постороннего 333 (его бот показывает всем) означает, что предыдущие уже обработаны
 tg_sync() {
   local n; n=$(jq -s '[.[] | select(.payload.chat_id == 333)] | length' "$TG/sent.jsonl" 2>/dev/null || echo 0)
   tgmsg 333 /id; wait_for bash -c "[ \$(jq -s '[.[] | select(.payload.chat_id == 333)] | length' $TG/sent.jsonl) -gt $n ]"
 }
-sent_method() { for _ in $(seq 1 30); do jq -e --arg m "$1" 'select(.method == $m)' "$TG/sent.jsonl" >/dev/null 2>&1 && return 0; sleep 0.5; done; return 1; }
+sent_method() { for _ in $(seq 1 150); do jq -e --arg m "$1" 'select(.method == $m)' "$TG/sent.jsonl" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 
 tgmsg 111 /status;  sent_has "autoXRAY" && pass "/status отвечает администратору" || fail "/status"
 tgmsg 111 /help; sent_has "autoXRAY $(autoxray version | awk '{print $2}'):" && pass "справка бота показывает версию" || fail "версия в справке"
 tgmsg 222 /status;  tgmsg 222 /users; tg_sync
 [ "$(jq -s '[.[] | select(.method == "sendMessage" and .payload.chat_id == 222)] | length' "$TG/sent.jsonl")" = 0 ] && pass "постороннему бот не отвечает" || fail "бот ответил постороннему"
 tgmsg 222 /id;      sent_has "222" && pass "/id работает у всех и показывает ID" || fail "/id"
-sent_kb() { for _ in $(seq 1 30); do jq -e --arg d "$1" 'select(.method == "sendMessage") | .payload.reply_markup.inline_keyboard[][] | select(.callback_data == $d)' "$TG/sent.jsonl" >/dev/null 2>&1 && return 0; sleep 0.5; done; return 1; }
+sent_kb() { for _ in $(seq 1 150); do jq -e --arg d "$1" 'select(.method == "sendMessage") | .payload.reply_markup.inline_keyboard[][] | select(.callback_data == $d)' "$TG/sent.jsonl" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 tgmsg 111 /users;   sent_kb "u:alice" && pass "/users: кнопка пользователя alice" || fail "/users"
 tgmsg 111 "/add frank 5 7"; sent_has "создан" && jq -e '.users[] | select(.name == "frank" and .limit == 5368709120 and .expire > 0)' /etc/autoxray/state.json >/dev/null && pass "/add создал frank с лимитом и сроком" || fail "/add frank"
 tgmsg 111 "/add bad!name"; sent_has "Имя:" && ! jq -e '.users[] | select(.name == "bad!name")' /etc/autoxray/state.json >/dev/null && pass "неверное имя отклонено" || fail "проверка имени"
 tgmsg 111 '/add x;touch /tmp/pwned 1'; tg_sync; [ ! -e /tmp/pwned ] && pass "внедрение команд через аргументы невозможно" || fail "ВНЕДРЕНИЕ КОМАНДЫ"
-frank_is() { local _; for _ in $(seq 1 40); do [ "$(jq --arg f "$1" '.users[] | select(.name == "frank") | .[$f]' /etc/autoxray/state.json)" = "$2" ] && return 0; sleep 0.25; done; return 1; }
+frank_is() { local _; for _ in $(seq 1 100); do [ "$(jq --arg f "$1" '.users[] | select(.name == "frank") | .[$f]' /etc/autoxray/state.json)" = "$2" ] && return 0; sleep 0.1; done; return 1; }
 tgmsg 111 "/limit frank 10"; frank_is limit 10737418240 && pass "/limit меняет лимит" || fail "/limit"
 tgcb 111 "u:frank:lim:50"; frank_is limit 53687091200 && pass "кнопка лимита 50 ГБ" || fail "кнопка лимита"
 tgcb 111 "u:frank:tog"; frank_is enabled false && pass "кнопка отключения" || fail "кнопка отключения"
@@ -954,21 +954,21 @@ tgmsg 111 "/untrust alice all"; tg_sync
 tgmsg 111 "/backup"; sent_has "bot backup pass" && pass "/backup без пароля бэкапов ничего не отправляет" || fail "/backup без пароля"
 printf 'secret-pass-1\nsecret-pass-1\n' | autoxray bot backup pass >/dev/null 2>&1; [ "$(stat -c %a /etc/autoxray/backup.pass)" = 600 ] && pass "пароль бэкапов задан (права 600)" || fail "backup pass"
 rm -f /tmp/tg/last-doc.bin; tgmsg 111 "/backup"
-for _ in $(seq 1 40); do [ -s /tmp/tg/last-doc.bin ] && break; sleep 0.5; done
+for _ in $(seq 1 200); do [ -s /tmp/tg/last-doc.bin ] && break; sleep 0.1; done
 jq -e 'select(.method == "sendDocument") | select(.payload.filename | test("\\.tar\\.gz\\.enc$"))' "$TG/sent.jsonl" >/dev/null 2>&1 && pass "копия приходит файлом .tar.gz.enc" || fail "имя файла копии"
 openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass pass:secret-pass-1 -in /tmp/tg/last-doc.bin 2>/dev/null | tar -tz 2>/dev/null | grep -q 'etc/autoxray/state.json' && pass "/backup присылает архив, он расшифровывается паролем и содержит state.json" || fail "копия в Telegram"
 openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass pass:wrong -in /tmp/tg/last-doc.bin 2>/dev/null | tar -tz >/dev/null 2>&1 && fail "копия открылась неверным паролем" || pass "с неверным паролем копия не открывается"
 openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass pass:secret-pass-1 -in /tmp/tg/last-doc.bin 2>/dev/null | tar -tz 2>/dev/null | grep -q 'backup.pass' && fail "пароль бэкапов попал в архив" || pass "пароль бэкапов в архив не попадает"
 autoxray bot backup on >/dev/null; rm -f /etc/autoxray/.backup-sent
 n_docs=$(jq -s '[.[] | select(.method == "sendDocument")] | length' "$TG/sent.jsonl"); autoxray collect >/dev/null 2>&1
-for _ in $(seq 1 40); do [ "$(jq -s '[.[] | select(.method == "sendDocument")] | length' "$TG/sent.jsonl")" -gt "$n_docs" ] && break; sleep 0.5; done
+for _ in $(seq 1 200); do [ "$(jq -s '[.[] | select(.method == "sendDocument")] | length' "$TG/sent.jsonl")" -gt "$n_docs" ] && break; sleep 0.1; done
 [ "$(jq -s '[.[] | select(.method == "sendDocument")] | length' "$TG/sent.jsonl")" -gt "$n_docs" ] && pass "еженедельная копия уходит из collect" || fail "еженедельная копия"
 autoxray collect >/dev/null 2>&1; sleep 1
 [ "$(jq -s '[.[] | select(.method == "sendDocument")] | length' "$TG/sent.jsonl")" -le "$((n_docs + 1))" ] && pass "повторно в ту же неделю копия не отправляется" || fail "копия отправлена дважды"
 autoxray bot backup off >/dev/null
 
 # режим клиента: приглашение, привязка Telegram, свои данные, чужое недоступно
-sent_to() { local i; for i in $(seq 1 40); do jq -e --argjson c "$1" --arg p "$2" 'select(.payload.chat_id == $c and ((.payload.text // "") | test($p)))' "$TG/sent.jsonl" >/dev/null 2>&1 && return 0; sleep 0.25; done; return 1; }
+sent_to() { local i; for i in $(seq 1 100); do jq -e --argjson c "$1" --arg p "$2" 'select(.payload.chat_id == $c and ((.payload.text // "") | test($p)))' "$TG/sent.jsonl" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 tgmsg 111 "/invite alice"; sent_has "t.me/axtest_bot\\?start=" && pass "/invite присылает ссылку-приглашение" || fail "/invite"
 CODE=$(jq -r '.users[] | select(.name == "alice") | .invite.code' /etc/autoxray/state.json); [ ${#CODE} = 16 ] && pass "код приглашения 16 символов, срок 7 дней" || fail "код: $CODE"
 tgmsg 555 "/start $CODE"; sent_to 555 "подключены как.*alice" && jq -e '.users[] | select(.name == "alice") | .tg == 555 and (.invite == null)' /etc/autoxray/state.json >/dev/null && pass "клиент привязал Telegram по приглашению, код израсходован" || fail "привязка по приглашению"
@@ -1043,7 +1043,7 @@ autoxray torrent alert off >/dev/null; [ "$(jq -r .log.loglevel /usr/local/etc/x
 autoxray bot test >/dev/null 2>&1; sent_has "Проверка уведомлений" && pass "bot test присылает уведомление администратору" || fail "bot test"
 autoxray user del hank >/dev/null
 touch /usr/local/bin/autoxray      # скрипт «обновили»: бот обязан сам выйти, чтобы systemd поднял его на новом коде
-for _ in $(seq 1 40); do kill -0 "$BOT" 2>/dev/null || break; sleep 0.5; done
+for _ in $(seq 1 200); do kill -0 "$BOT" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$BOT" 2>/dev/null && fail "бот не перезапустился после замены скрипта" || pass "бот сам выходит на перезапуск, если скрипт обновили"
 grep -q 'скрипт обновлён' /tmp/bot-run.out || fail "в журнале бота нет сообщения об обновлении"
 kill "$BOT" 2>/dev/null; wait "$BOT" 2>/dev/null

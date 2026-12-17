@@ -27,12 +27,13 @@ case "${1:-all}" in
   bridge)  suites=(bridge) ;;
   install) suites=(fresh migrate verify) ;;
   supply-chain) suites=(supply-chain) ;;
+  non-direct) suites=(bridge fresh migrate verify supply-chain) ;;
   unit)    suites=(unit) ;;
   all)     suites=(direct bridge fresh migrate verify supply-chain unit) ;;
-  *) echo "usage: $0 [direct|bridge|install|supply-chain|unit|all]"; exit 2 ;;
+  *) echo "usage: $0 [direct|bridge|install|supply-chain|non-direct|unit|all]"; exit 2 ;;
 esac
 
-if [[ ${suites[*]} != unit ]]; then
+if [[ ${suites[*]} != unit && ${AX_SKIP_BUILD:-0} != 1 ]]; then
   docker build -q -t "$IMG" tests/docker >/dev/null
 fi
 

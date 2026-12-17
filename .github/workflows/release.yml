@@ -9,22 +9,52 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  lint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Тег совпадает с VERSION
+      - name: Тег совпадает с VERSION и проверки
         run: |
           tag="${GITHUB_REF_NAME#v}"
           [ "$tag" = "$(tr -d '[:space:]' < VERSION)" ] || { echo "тег $tag != VERSION"; exit 1; }
           tests/check-version.sh && tests/check-functions.sh
-
-      - name: Тесты
-        run: |
           shellcheck -S warning autoxray install.sh templates/gen_page.sh components/telegram/*.sh tests/*.sh tests/stubs/* tests/docker/*.sh tools/*.sh
-          tests/run.sh all
+          tests/run.sh unit
 
+  e2e-direct:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: tests/docker
+          load: true
+          tags: autoxray-test:local
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: e2e direct
+        run: AX_SKIP_BUILD=1 tests/run.sh direct
+
+  e2e-other:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: tests/docker
+          load: true
+          tags: autoxray-test:local
+          cache-from: type=gha
+      - name: e2e bridge, install, migrate, supply-chain
+        run: AX_SKIP_BUILD=1 tests/run.sh non-direct
+
+  release:
+    needs: [lint, e2e-direct, e2e-other]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: Сборка артефактов
         run: |
           mkdir dist

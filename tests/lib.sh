@@ -15,7 +15,7 @@ finish() {
 }
 
 # wait_for <команда...> — до 10 с ждёт, пока команда не выполнится успешно (вместо фиксированных sleep)
-wait_for() { local _; for _ in $(seq 1 40); do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; done; return 1; }
+wait_for() { local _; for _ in $(seq 1 100); do "$@" >/dev/null 2>&1 && return 0; sleep 0.1; done; return 1; }
 not_user() { ! jq -e --arg n "$1" '.users[] | select(.name == $n)' /etc/autoxray/state.json >/dev/null; }
 
 # Статус пользователя (active|limit|expired|disabled) из машиночитаемого списка
