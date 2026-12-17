@@ -46,6 +46,7 @@ summary::-webkit-details-marker{display:none}
 .badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;margin-left:6px;vertical-align:1px}
 .badge.act{background:rgba(255,107,107,.16);color:var(--bad);border:1px solid rgba(255,107,107,.35)}
 .badge.exp{background:var(--card2);color:var(--muted);border:1px solid var(--line)}
+.badge.jail{background:rgba(124,140,255,.16);color:var(--accent2);border:1px solid rgba(124,140,255,.35)}
 .info{display:block;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:1px}
 details .sub{margin:8px 0 2px 12px;padding:8px 10px;background:var(--card2);border-radius:10px;font-size:12.5px;display:grid;gap:4px}
 details .sub .kv{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
@@ -82,7 +83,7 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
 
   <div class="three">
     <section class="card"><h2>Страны</h2><div id="cc">{{S_CC}}</div></section>
-    <section class="card"><h2>Куда стучались (логины)</h2><div id="users">{{S_USERS}}</div></section>
+    <section class="card"><h2>Куда стучались (логины / пути)</h2><div id="users">{{S_USERS}}</div></section>
     <section class="card"><h2>Причины банов</h2><div id="reasons">{{S_REASONS}}</div></section>
   </div>
 
@@ -134,12 +135,12 @@ var INFO = {{INFO}};
     }
     var ipList=Object.keys(ipCounts).map(function(ip){
       var m=ipsMeta[ip]||{};
-      return {ip:ip,bans:ipCounts[ip],active:!!activeSet[ip],first:m.first||0,last:m.last||0,
-        reason:m.reason||"",users:m.users||[],client:m.client||"",port:m.port||"22",attempts:m.attempts||0,sample:m.sample||""};
+      return {ip:ip,bans:ipCounts[ip],active:!!activeSet[ip],jail:m.jail||"sshd",first:m.first||0,last:m.last||0,
+        reason:m.reason||"",users:m.users||[],paths:m.paths||[],host:m.host||"",client:m.client||"",port:m.port||"22",attempts:m.attempts||0,sample:m.sample||""};
     }).sort(function(a,b){return (b.active-a.active)||(b.bans-a.bans)||(b.last-a.last)});
     var q=query.trim().toLowerCase();
     var filtered=q?ipList.filter(function(x){
-      var hay=(x.ip+" "+x.reason+" "+(x.users||[]).join(" ")+" "+x.client+" "+infoTxt(x.ip)).toLowerCase();
+      var hay=(x.ip+" "+x.jail+" "+x.reason+" "+(x.users||[]).join(" ")+" "+(x.paths||[]).join(" ")+" "+x.host+" "+x.client+" "+infoTxt(x.ip)).toLowerCase();
       return hay.indexOf(q)>=0;
     }):ipList;
     $("kpi").innerHTML=[
@@ -152,13 +153,17 @@ var INFO = {{INFO}};
     $("days").innerHTML=d30.length?d30.map(function(k){var v=(daysObj[k]&&daysObj[k].bans)||0;return '<i title="'+k+': '+fmt(v)+'" style="height:'+Math.max(3,v*100/dm)+'%"></i>'}).join(""):'<div class="empty" style="width:100%">Нет данных</div>';
     $("ips").innerHTML=filtered.length?filtered.slice(0,50).map(function(x){
       var inf=infoTxt(x.ip), badge=x.active?'<span class="badge act">активен</span>':'<span class="badge exp">истёк</span>';
-      var us=(x.users&&x.users.length)?x.users.map(esc).join(", "):"—";
-      return '<details><summary><div class="ipmain"><span class="ipcode">'+esc(x.ip)+'</span>'+badge+(inf?'<small class="info">'+esc(inf)+'</small>':'')+'</div><span class="muted">банов: '+fmt(x.bans)+'</span></summary>'
+      var jlbl=x.jail==="autoxray-404"?"404":(x.jail==="autoxray-sni"?"SNI":"SSH");
+      var jbadge='<span class="badge jail">'+jlbl+'</span>';
+      var isWeb=(x.jail==="autoxray-404"||x.jail==="autoxray-sni");
+      var target=isWeb?('Host: '+esc(x.host||"—")+(x.paths&&x.paths.length?' · пути: '+x.paths.map(esc).join(", "):'')):('SSH:'+esc(x.port||"22")+' · логины: '+((x.users&&x.users.length)?x.users.map(esc).join(", "):"—"));
+      var clLbl=isWeb?"User-Agent":"Клиент / Banner";
+      return '<details><summary><div class="ipmain"><span class="ipcode">'+esc(x.ip)+'</span>'+jbadge+badge+(inf?'<small class="info">'+esc(inf)+'</small>':'')+'</div><span class="muted">банов: '+fmt(x.bans)+'</span></summary>'
         +'<div class="sub">'
         +'<div class="kv"><span>Когда</span><span>'+esc(fmtTs(x.first))+' — '+esc(fmtTs(x.last))+'</span></div>'
         +'<div class="kv"><span>Почему</span><span>'+esc(x.reason||"Не зафиксировано в свежем журнале")+'</span></div>'
-        +'<div class="kv"><span>Куда стучался</span><span>SSH:'+esc(x.port||"22")+' · логины: '+us+'</span></div>'
-        +(x.client?'<div class="kv"><span>Клиент / Banner</span><span>'+esc(x.client)+'</span></div>':'')
+        +'<div class="kv"><span>Куда стучался</span><span>'+target+'</span></div>'
+        +(x.client?'<div class="kv"><span>'+clLbl+'</span><span>'+esc(x.client)+'</span></div>':'')
         +(x.attempts?'<div class="kv"><span>Попыток в логе</span><span>'+fmt(x.attempts)+'</span></div>':'')
         +(x.sample?'<div class="sample">'+esc(x.sample)+'</div>':'')
         +'</div></details>';
@@ -168,6 +173,7 @@ var INFO = {{INFO}};
       var inf=INFO[x.ip];
       if(inf&&inf.cc)ccMap[inf.cc]=(ccMap[inf.cc]||0)+1;
       (x.users||[]).forEach(function(u){uMap[u]=(uMap[u]||0)+1});
+      (x.paths||[]).forEach(function(p){uMap[p]=(uMap[p]||0)+1});
       if(x.reason)rMap[x.reason]=(rMap[x.reason]||0)+1;
     });
     rows($("cc"),top(ccMap,8),totIp,function(c){return flag(c)+" "+esc(c)});
@@ -176,7 +182,7 @@ var INFO = {{INFO}};
     var ev=(DATA.events||[]).slice().reverse().slice(0,30);
     $("events").innerHTML=ev.length?ev.map(function(e){
       var inf=INFO[e.ip], cc=(inf&&inf.cc)?flag(inf.cc)+" "+inf.cc:"";
-      var det=[e.reason||"",(e.users&&e.users.length)?"логины: "+e.users.join(", "):"",e.client||""].filter(Boolean).join(" · ");
+      var det=[e.reason||"",(e.users&&e.users.length)?"логины: "+e.users.join(", "):(e.paths&&e.paths.length?"пути: "+e.paths.join(", "):""),e.client||""].filter(Boolean).join(" · ");
       return '<tr><td>'+esc(fmtTs(e.ts))+'</td><td>'+esc(e.action)+'</td><td class="ipcode">'+esc(e.ip)+(cc?' <span class="muted">'+esc(cc)+'</span>':'')+'</td><td>'+esc(det||"—")+'</td><td>'+esc(e.by||"—")+'</td></tr>';
     }).join(""):'<tr><td colspan="5" class="empty">Событий пока нет</td></tr>';
   }

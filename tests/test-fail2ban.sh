@@ -34,11 +34,21 @@ case $* in
     printf "['multi-set', 'sshd', 'action', 'nftables', [['port', '%s']]]\n" "$(configured_ports)" ;;
   'get dbfile') printf 'Current database file is:\n\140- %s\n' "$AX_F2B_FIXTURE/db" ;;
   'get sshd action nftables port') [[ -e active ]]; cat live-ports ;;
+  'reload')
+    [[ ! -e invalid-config ]] ;;
   'reload --restart --if-exists sshd')
     [[ ! -e /proc/$$/fd/8 ]]
     configured_ports >live-ports
     if [[ -e reload-fails-once ]]; then rm reload-fails-once; exit 1; fi
     touch active ;;
+  'status autoxray-404')
+    [[ -e active && -f ${AX_F2B_WEB_JAIL:-/dev/null} ]] || exit 1
+    printf 'Status for the jail: autoxray-404\n  Currently failed: 0\n  Total failed: 5\n  Currently banned: 1\n  Total banned: 1\n' ;;
+  'status autoxray-sni')
+    [[ -e active && -f ${AX_F2B_WEB_JAIL:-/dev/null} ]] || exit 1
+    printf 'Status for the jail: autoxray-sni\n  Currently failed: 0\n  Total failed: 1\n  Currently banned: 1\n  Total banned: 1\n' ;;
+  'get autoxray-404 banip') [[ -f bans-404 ]] && tr '\n' ' ' <bans-404 || true ;;
+  'get autoxray-sni banip') [[ -f bans-sni ]] && tr '\n' ' ' <bans-sni || true ;;
   'status sshd')
     [[ -e active ]] || exit 1
     tb=29; [[ -f total_banned ]] && tb=$(cat total_banned)
@@ -416,3 +426,38 @@ callback 10001 10001 private "$(confirm_data)" 2>>"$FIXTURE/audit.log"
 assert_contains "$TG_MSG" 'Все IP разблокированы'
 [[ ! -s $FIXTURE/bans ]]
 printf 'OK: persistent Fail2ban stats, restart resilience, whitelist, /ban, unban-all and bot UI\n'
+
+# Web jails (404 + SNI/Host), multi-jail collection, and accurate SSH attempt count
+export AX_F2B_WEB_JAIL="$FIXTURE/92-autoxray-web.local"
+export AX_F2B_FILTER_DIR="$FIXTURE/filter.d"
+export AX_F2B_404_LOG="$FIXTURE/autoxray-404.log"
+export AX_F2B_SNI_LOG="$FIXTURE/autoxray-sni.log"
+export F2B_WEB_JAIL="$AX_F2B_WEB_JAIL"
+export F2B_FILTER_DIR="$AX_F2B_FILTER_DIR"
+export F2B_404_LOG="$AX_F2B_404_LOG"
+export F2B_SNI_LOG="$AX_F2B_SNI_LOG"
+f2b_setup_web_jails
+grep -Fq 'maxretry = 5' "$F2B_WEB_JAIL"
+grep -Fq 'maxretry = 1' "$F2B_WEB_JAIL"
+grep -Fq 'favicon\.ico' "$F2B_FILTER_DIR/autoxray-404.conf"
+cat >"$F2B_404_LOG" <<'LOG'
+2026-12-17T09:00:01+00:00 ip=203.0.113.44 status=404 host="vpn.test" req="GET /.env HTTP/1.1" ua="masscan/1.3"
+2026-12-17T09:00:02+00:00 ip=203.0.113.44 status=404 host="vpn.test" req="GET /wp-login.php HTTP/1.1" ua="masscan/1.3"
+LOG
+cat >"$F2B_SNI_LOG" <<'LOG'
+2026-12-17T09:01:00+00:00 ip=203.0.113.55 status=444 host="evil.scanner.com" req="GET / HTTP/1.1" ua="Go-http-client/2.0"
+LOG
+printf '203.0.113.44\n' >"$FIXTURE/bans-404"
+printf '203.0.113.55\n' >"$FIXTURE/bans-sni"
+enr_web=$(f2b_enrich_ips 198.51.100.22 203.0.113.44 203.0.113.55)
+jq -e '.["198.51.100.22"].attempts == 3 and .["203.0.113.44"].jail == "autoxray-404" and (.["203.0.113.44"].paths | index("/.env") != null) and .["203.0.113.44"].client == "masscan/1.3" and .["203.0.113.55"].jail == "autoxray-sni" and .["203.0.113.55"].host == "evil.scanner.com" and .["203.0.113.55"].client == "Go-http-client/2.0"' <<<"$enr_web" >/dev/null
+TG_DOC=''
+callback 10001 10001 private 'f2b:rep'
+[[ -s $TG_DOC ]]
+grep -Fq 'masscan/1.3' "$TG_DOC"
+grep -Fq '/.env' "$TG_DOC"
+grep -Fq 'evil.scanner.com' "$TG_DOC"
+grep -Fq 'Go-http-client/2.0' "$TG_DOC"
+f2b_disable_web_jails
+[[ ! -e $F2B_WEB_JAIL ]]
+printf 'OK: web jails (404 + SNI), multi-jail enrichment, and HTML report\n'
