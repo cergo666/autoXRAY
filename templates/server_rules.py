@@ -109,7 +109,7 @@ def transformed(raw: str, state: dict) -> str:
             raise PolicyError("Некорректный список domain")
         if tag == "block-bt" and rule.get("protocol") == ["bittorrent"] and not flags["bittorrent"]:
             continue
-        if tag == "block" and domains:
+        if tag in ("block", "block-ads", "block-spy", "block-ipcheck") and domains:
             skip = set()
             if allowed and "geosite:private" in domains:
                 private_domains.append({**rule, "domain": ["geosite:private"]})

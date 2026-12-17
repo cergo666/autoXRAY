@@ -47,8 +47,15 @@ case $* in
   'status autoxray-sni')
     [[ -e active && -f ${AX_F2B_WEB_JAIL:-/dev/null} ]] || exit 1
     printf 'Status for the jail: autoxray-sni\n  Currently failed: 0\n  Total failed: 1\n  Currently banned: 1\n  Total banned: 1\n' ;;
+  'status autoxray-scanner')
+    [[ -e active && -f ${AX_F2B_WEB_JAIL:-/dev/null} ]] || exit 1
+    printf 'Status for the jail: autoxray-scanner\n  Currently failed: 0\n  Total failed: 1\n  Currently banned: 1\n  Total banned: 1\n' ;;
   'get autoxray-404 banip') [[ -f bans-404 ]] && tr '\n' ' ' <bans-404 || true ;;
   'get autoxray-sni banip') [[ -f bans-sni ]] && tr '\n' ' ' <bans-sni || true ;;
+  'get autoxray-scanner banip') [[ -f bans-scan ]] && tr '\n' ' ' <bans-scan || true ;;
+  'set autoxray-scanner banip '*)
+    [[ $# == 4 ]] || exit 1
+    printf '%s\n' "$4" >>bans-scan ;;
   'status sshd')
     [[ -e active ]] || exit 1
     tb=29; [[ -f total_banned ]] && tb=$(cat total_banned)
@@ -432,25 +439,56 @@ export AX_F2B_WEB_JAIL="$FIXTURE/92-autoxray-web.local"
 export AX_F2B_FILTER_DIR="$FIXTURE/filter.d"
 export AX_F2B_404_LOG="$FIXTURE/autoxray-404.log"
 export AX_F2B_SNI_LOG="$FIXTURE/autoxray-sni.log"
+export AX_F2B_SCAN_LOG="$FIXTURE/autoxray-scanner.log"
 export F2B_WEB_JAIL="$AX_F2B_WEB_JAIL"
 export F2B_FILTER_DIR="$AX_F2B_FILTER_DIR"
 export F2B_404_LOG="$AX_F2B_404_LOG"
 export F2B_SNI_LOG="$AX_F2B_SNI_LOG"
+export F2B_SCAN_LOG="$AX_F2B_SCAN_LOG"
 f2b_setup_web_jails
 grep -Fq 'maxretry = 5' "$F2B_WEB_JAIL"
 grep -Fq 'maxretry = 1' "$F2B_WEB_JAIL"
+grep -Fq '[autoxray-scanner]' "$F2B_WEB_JAIL"
 grep -Fq 'favicon\.ico' "$F2B_FILTER_DIR/autoxray-404.conf"
+# Verify failregex matches Fail2ban-stripped log lines (without leading ISO8601 timestamp)
+python3 - "$F2B_FILTER_DIR/autoxray-sni.conf" "$F2B_FILTER_DIR/autoxray-404.conf" "$F2B_FILTER_DIR/autoxray-scanner.conf" <<'PY'
+import re, sys
+def load_rx(p):
+    for line in open(p):
+        if line.startswith("failregex = "):
+            return line[len("failregex = "):].strip().replace("<HOST>", r"(?P<host>\S+)")
+    raise AssertionError("no failregex in " + p)
+sni_rx = re.compile(load_rx(sys.argv[1]))
+f404_rx = re.compile(load_rx(sys.argv[2]))
+scan_rx = re.compile(load_rx(sys.argv[3]))
+assert sni_rx.match('ip=129.227.46.131 status=444 host="2.26.68.146" req="GET /114.exe HTTP/1.1" ua="Linksys"')
+assert sni_rx.match(r'ip=66.228.53.204 status=400 host="_" req="\x16\x03\x01\x00{" ua="-"')
+assert f404_rx.match('ip=203.0.113.44 status=404 host="vpn.test" req="GET /.env HTTP/1.1" ua="masscan/1.3"')
+assert not f404_rx.match('ip=203.0.113.44 status=404 host="vpn.test" req="GET /favicon.ico HTTP/1.1" ua="Mozilla"')
+assert scan_rx.match('ip=216.180.246.24 status=444 host="vpn.test" req="GET /admin/index.html HTTP/1.1" ua="Mozilla/5.0 (compatible; GenomeCrawlerd/1.0; +https://www.nokia.com/genomecrawler)"')
+assert scan_rx.match('ip=130.226.254.28 status=444 host="vpn.test" req="GET / HTTP/1.1" ua="research-scanner (+https://github.com/Deckris/favicon-internet-scanner)"')
+assert scan_rx.match('ip=198.51.100.88 status=444 host="vpn.test" req="GET /.env HTTP/1.1" ua="Mozilla/5.0"')
+PY
 cat >"$F2B_404_LOG" <<'LOG'
 2026-12-17T09:00:01+00:00 ip=203.0.113.44 status=404 host="vpn.test" req="GET /.env HTTP/1.1" ua="masscan/1.3"
 2026-12-17T09:00:02+00:00 ip=203.0.113.44 status=404 host="vpn.test" req="GET /wp-login.php HTTP/1.1" ua="masscan/1.3"
+2026-12-17T09:00:05+00:00 ip=203.0.113.77 status=404 host="vpn.test" req="GET /nonexistent HTTP/1.1" ua="Mozilla/5.0"
 LOG
 cat >"$F2B_SNI_LOG" <<'LOG'
 2026-12-17T09:01:00+00:00 ip=203.0.113.55 status=444 host="evil.scanner.com" req="GET / HTTP/1.1" ua="Go-http-client/2.0"
 LOG
+cat >"$F2B_SCAN_LOG" <<'LOG'
+2026-12-17T09:02:00+00:00 ip=216.180.246.24 status=444 host="vpn.test" req="GET /admin/index.html HTTP/1.1" ua="Mozilla/5.0 (compatible; GenomeCrawlerd/1.0; +https://www.nokia.com/genomecrawler)"
+LOG
+printf '{"203.0.113.77": "scan1.shadowserver.io."}\n' >"$FIXTURE/ptr-map.json"
+AX_F2B_PTR_MAP="$FIXTURE/ptr-map.json" AX_F2B_PTR_CACHE="$FIXTURE/ptr-cache.json" f2b_scan_ptr_check
+grep -Fq '203.0.113.77' "$FIXTURE/bans-scan"
+grep -Fq 'PTR:Shadowserver' "$F2B_SCAN_LOG"
 printf '203.0.113.44\n' >"$FIXTURE/bans-404"
 printf '203.0.113.55\n' >"$FIXTURE/bans-sni"
-enr_web=$(f2b_enrich_ips 198.51.100.22 203.0.113.44 203.0.113.55)
-jq -e '.["198.51.100.22"].attempts == 3 and .["203.0.113.44"].jail == "autoxray-404" and (.["203.0.113.44"].paths | index("/.env") != null) and .["203.0.113.44"].client == "masscan/1.3" and .["203.0.113.55"].jail == "autoxray-sni" and .["203.0.113.55"].host == "evil.scanner.com" and .["203.0.113.55"].client == "Go-http-client/2.0"' <<<"$enr_web" >/dev/null
+printf '216.180.246.24\n' >>"$FIXTURE/bans-scan"
+enr_web=$(f2b_enrich_ips 198.51.100.22 203.0.113.44 203.0.113.55 216.180.246.24 203.0.113.77)
+jq -e '.["198.51.100.22"].attempts == 3 and .["203.0.113.44"].jail == "autoxray-404" and (.["203.0.113.44"].paths | index("/.env") != null) and .["203.0.113.44"].client == "masscan/1.3" and .["203.0.113.55"].jail == "autoxray-sni" and .["203.0.113.55"].host == "evil.scanner.com" and .["203.0.113.55"].client == "Go-http-client/2.0" and .["216.180.246.24"].jail == "autoxray-scanner" and .["216.180.246.24"].reason == "Сканер: GenomeCrawlerd (Nokia)" and .["203.0.113.77"].jail == "autoxray-scanner" and .["203.0.113.77"].reason == "Сканер (PTR): Shadowserver"' <<<"$enr_web" >/dev/null
 TG_DOC=''
 callback 10001 10001 private 'f2b:rep'
 [[ -s $TG_DOC ]]
@@ -458,6 +496,8 @@ grep -Fq 'masscan/1.3' "$TG_DOC"
 grep -Fq '/.env' "$TG_DOC"
 grep -Fq 'evil.scanner.com' "$TG_DOC"
 grep -Fq 'Go-http-client/2.0' "$TG_DOC"
+grep -Fq 'GenomeCrawlerd' "$TG_DOC"
+grep -Fq 'Shadowserver' "$TG_DOC"
 f2b_disable_web_jails
 [[ ! -e $F2B_WEB_JAIL ]]
-printf 'OK: web jails (404 + SNI), multi-jail enrichment, and HTML report\n'
+printf 'OK: web jails (404 + SNI + scanner + PTR), multi-jail enrichment, and HTML report\n'

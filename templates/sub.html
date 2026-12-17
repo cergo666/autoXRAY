@@ -12,10 +12,14 @@
 :root{--bg:#0e1117;--card:#161b24;--card2:#1c2230;--line:#262e3d;--text:#e6e9ef;--muted:#8b95a7;--accent:#4cc2ff;--accent2:#7c8cff;--ok:#3ddc97;--warn:#ffb454;--bad:#ff6b6b;--code:#0b0e14;--shadow:0 10px 30px rgba(0,0,0,.35)}
 @media(prefers-color-scheme:light){:root{--bg:#f4f6fb;--card:#fff;--card2:#f0f3f9;--line:#e1e6f0;--text:#161b24;--muted:#5d687d;--accent:#0a84d6;--accent2:#5560e8;--ok:#16a870;--warn:#d98410;--bad:#d64545;--code:#f4f6fb;--shadow:0 10px 30px rgba(20,30,60,.08)}}
 *{box-sizing:border-box;margin:0}
-body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:24px 16px 48px;-webkit-font-smoothing:antialiased}
-.wrap{max-width:720px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:24px 28px 60px;-webkit-font-smoothing:antialiased}
+@media(max-width:720px){body{padding:14px 10px 48px}}
+.wrap{max-width:1400px;width:100%;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
 .wrap>*{min-width:0}
-.hero{background:linear-gradient(135deg,var(--accent2),var(--accent));color:#fff;border-radius:20px;padding:24px;box-shadow:var(--shadow)}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(360px,1fr));gap:16px}
+.two>*{min-width:0}
+.cfg-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin-top:10px}
+.hero{background:linear-gradient(135deg,#2a3a7a,var(--accent2),var(--accent));color:#fff;border-radius:20px;padding:22px 24px;box-shadow:var(--shadow)}
 .hero .top{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
 .hero h1{font-size:22px;font-weight:700;letter-spacing:-.01em}
 .hero .sub{opacity:.85;font-size:13px;margin-top:2px;word-break:break-all}
@@ -25,7 +29,7 @@ body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMac
 .meter .row{display:flex;justify-content:space-between;font-size:13px;margin-bottom:6px}
 .bar{height:8px;background:rgba(255,255,255,.25);border-radius:99px;overflow:hidden}
 .bar i{display:block;height:100%;width:0;background:#fff;border-radius:99px;transition:width .6s ease}
-.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px;box-shadow:var(--shadow)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:var(--shadow)}
 .card h2{font-size:16px;margin-bottom:4px;display:flex;align-items:center;gap:10px}
 .num{display:inline-grid;place-items:center;width:24px;height:24px;border-radius:50%;background:var(--accent);color:#fff;font-size:13px;font-weight:700}
 .muted{color:var(--muted);font-size:13px}
@@ -82,61 +86,65 @@ footer{text-align:center;color:var(--muted);font-size:12px;margin-top:8px}footer
     <p class="muted" id="warnText"></p>
   </section>
 
-  <section class="card">
-    <h2><span class="num">1</span>Установите приложение</h2>
-    <p class="muted">Подойдёт любое из них — они умеют читать готовую подписку с маршрутизацией.</p>
-    <div class="apps">
-      <a class="app" href="https://www.happ.su/main/ru" target="_blank" rel="noopener"><b>Happ</b><span>iOS · Android · macOS · Windows · Linux</span></a>
-      <a class="app" href="https://v2raytun.com/" target="_blank" rel="noopener"><b>v2rayTun</b><span>iOS · Android · Windows</span></a>
-      <a class="app" href="https://github.com/2dust/v2rayN/releases/" target="_blank" rel="noopener"><b>v2rayN</b><span>Windows · Linux</span></a>
-    </div>
-  </section>
+  <div class="two">
+    <section class="card">
+      <h2><span class="num">1</span>Установите приложение</h2>
+      <p class="muted">Подойдёт любое из них — они умеют читать готовую подписку с маршрутизацией.</p>
+      <div class="apps">
+        <a class="app" href="https://www.happ.su/main/ru" target="_blank" rel="noopener"><b>Happ</b><span>iOS · Android · macOS · Windows · Linux</span></a>
+        <a class="app" href="https://v2raytun.com/" target="_blank" rel="noopener"><b>v2rayTun</b><span>iOS · Android · Windows</span></a>
+        <a class="app" href="https://github.com/2dust/v2rayN/releases/" target="_blank" rel="noopener"><b>v2rayN</b><span>Windows · Linux</span></a>
+      </div>
+    </section>
 
-  <section class="card">
-    <h2><span class="num">2</span>Добавьте подписку</h2>
-    <p class="muted">Одним нажатием — или скопируйте ссылку и вставьте в любое приложение вручную: сервер сам отдаст ему подходящий формат. Маршрутизацию в приложении выключите: она уже внутри подписки.</p>
-    <div class="row">
-      <a class="btn primary" id="addHapp" href="#">⚡ Добавить в Happ</a>
-      <a class="btn" id="addTun" href="#">Добавить в v2rayTun</a>
-      <button class="btn ghost" data-qr="subLink">QR</button>
-    </div>
-    <div class="subbox">
-      <code id="subLink">{{SUB_URL}}</code>
-      <button class="btn" data-copy="subLink">Копировать</button>
-    </div>
-  </section>
+    <section class="card">
+      <h2><span class="num">2</span>Добавьте подписку</h2>
+      <p class="muted">Одним нажатием — или скопируйте ссылку и вставьте в любое приложение вручную: сервер сам отдаст ему подходящий формат. Маршрутизацию в приложении выключите: она уже внутри подписки.</p>
+      <div class="row">
+        <a class="btn primary" id="addHapp" href="#">⚡ Добавить в Happ</a>
+        <a class="btn" id="addTun" href="#">Добавить в v2rayTun</a>
+        <button class="btn ghost" data-qr="subLink">QR</button>
+      </div>
+      <div class="subbox">
+        <code id="subLink">{{SUB_URL}}</code>
+        <button class="btn" data-copy="subLink">Копировать</button>
+      </div>
+    </section>
+  </div>
 
-  <section class="card">
-    <h2>📱 Если приложение не поняло ссылку</h2>
-    <p class="muted">Ссылка выше подходит почти всем. Если приложение её не приняло, возьмите формат вручную. Для v2rayNG, NekoBox, Streisand, Hiddify и других: обычная подписка со списком ссылок.</p>
-    <div class="subbox">
-      <code id="linksSub">{{LINKS_URL}}</code>
-      <button class="btn" data-copy="linksSub">Копировать</button>
-      <button class="btn ghost" data-qr="linksSub">QR</button>
-    </div>
-  </section>
+  <div class="two">
+    <section class="card">
+      <h2>📱 Если приложение не поняло ссылку</h2>
+      <p class="muted">Ссылка выше подходит почти всем. Если приложение её не приняло, возьмите формат вручную. Для v2rayNG, NekoBox, Streisand, Hiddify и других: обычная подписка со списком ссылок.</p>
+      <div class="subbox">
+        <code id="linksSub">{{LINKS_URL}}</code>
+        <button class="btn" data-copy="linksSub">Копировать</button>
+        <button class="btn ghost" data-qr="linksSub">QR</button>
+      </div>
+    </section>
 
-  <section class="card">
-    <h2>🧩 Clash и sing-box</h2>
-    <p class="muted">Clash Verge, Stash, FlClash и другие на Mihomo: первая ссылка. sing-box (SFA, SFI, версия 1.11 и новее): вторая. В sing-box нет XHTTP, там работают Vision и Hysteria2. Российские сайты открываются напрямую, если так настроено у вас.</p>
-    <div class="subbox">
-      <code id="clashSub">{{CLASH_URL}}</code>
-      <button class="btn" data-copy="clashSub">Копировать</button>
-      <button class="btn ghost" data-qr="clashSub">QR</button>
-    </div>
-    <div class="subbox">
-      <code id="singSub">{{SING_URL}}</code>
-      <button class="btn" data-copy="singSub">Копировать</button>
-      <button class="btn ghost" data-qr="singSub">QR</button>
-    </div>
-  </section>
+    <section class="card">
+      <h2>🧩 Clash и sing-box</h2>
+      <p class="muted">Clash Verge, Stash, FlClash и другие на Mihomo: первая ссылка. sing-box (SFA, SFI, версия 1.11 и новее): вторая. В sing-box нет XHTTP, там работают Vision и Hysteria2. Российские сайты открываются напрямую, если так настроено у вас.</p>
+      <div class="subbox">
+        <code id="clashSub">{{CLASH_URL}}</code>
+        <button class="btn" data-copy="clashSub">Копировать</button>
+        <button class="btn ghost" data-qr="clashSub">QR</button>
+      </div>
+      <div class="subbox">
+        <code id="singSub">{{SING_URL}}</code>
+        <button class="btn" data-copy="singSub">Копировать</button>
+        <button class="btn ghost" data-qr="singSub">QR</button>
+      </div>
+    </section>
+  </div>
 
   {{TG_BLOCK}}
 
   <section class="card">
     <details>
       <summary>Отдельные конфиги (для роутера и приложений без подписки)</summary>
-      {{CONFIGS}}
+      <div class="cfg-grid">{{CONFIGS}}</div>
     </details>
   </section>
 

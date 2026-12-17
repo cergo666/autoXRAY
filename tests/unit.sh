@@ -177,6 +177,55 @@ rm -f "$rp_err"
 [[ $rp_sniff != *"cloudflare-dns.com"* && $rp_sniff == *$'\t'"-1"$'\t\t\t\t\t'"1"$'\t\t'* ]] \
   && ok_test "sniffing: DoH IP распознан как cloudflare-dns.com и отфильтрован" || fail_test "sniffing DoH: $rp_sniff"
 
+# -------------------------------------------------------- XRAY_JQ + per-user + argo + dash
+echo "== XRAY_JQ (детализация block-* и права пользователя) + Argo + Dashboard =="
+ut_dir=$(mktemp -d)
+export AX_ETC="$ut_dir" AX_REPORT_WEB="$ut_dir/web" STATE="$ut_dir/state.json" TRAFFIC="$ut_dir/traffic.json" BANS="$ut_dir/bans.json" TPL_DIR="$PWD/templates" REPORT_WEB="$ut_dir/web" LOCK="$ut_dir/.lock"
+mkdir -p "$ut_dir/web"
+cat >"$TRAFFIC" <<<'{}'
+cat >"$BANS" <<<'[]'
+cat >"$STATE" <<'JSON'
+{
+  "mode": "direct",
+  "domain": "vpn.test",
+  "fingerprint": "chrome",
+  "paths": {"xhttp": "xh1", "auth": "/auth"},
+  "socks": {"user": "u", "pass": "p"},
+  "warp": {"registered": true, "enabled": true, "secretKey": "k", "address": ["172.16.0.2/32"], "peerPublicKey": "pk", "endpoint": "162.159.192.1:2408", "reserved": [0,0,0]},
+  "argo": {"mode": "host", "host": "cdn.vpn.test"},
+  "users": [
+    {"name": "u1", "uuid": "11111111-1111-1111-1111-111111111111", "hy2": "pw1", "enabled": true, "limit": 0, "expire": 0, "torrent": "warp", "ads": false, "all_warp": true}
+  ]
+}
+JSON
+xcfg=$(render_xray_json "$STATE")
+jq -e '([.outbounds[].tag] | index("block-ads") != null and index("block-spy") != null and index("block-ipcheck") != null)
+  and any(.routing.rules[]; .protocol == ["bittorrent"] and .outboundTag == "warp" and .user == ["u1"])
+  and any(.routing.rules[]; .outboundTag == "direct" and .user == ["u1"] and (.domain | index("geosite:category-ads") != null))
+  and any(.routing.rules[]; .outboundTag == "warp" and .user == ["u1"] and (.domain == null) and (.protocol == null))' <<<"$xcfg" >/dev/null \
+  && ok_test "XRAY_JQ: block-ads/spy/ipcheck и per-user torrent/ads/warp_all" || fail_test "XRAY_JQ per-user"
+sub_u1=$(sub_json u1)
+jq -e 'any(.[]; .remarks == "☁️ Cloudflare CDN (XHTTP)" and .outbounds[0].settings.vnext[0].address == "cdn.vpn.test")
+  and (.[0].routing.rules | map(select(.protocol == ["bittorrent"])) | length == 0)' <<<"$sub_u1" >/dev/null \
+  && ok_test "sub_json: профиль Argo CDN и убран клиентский bittorrent direct" || fail_test "sub_json argo/prefs"
+jq '(.users[0].hide) = ["argo"]' "$STATE" >"$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+sub_u1_hidden=$(sub_json u1)
+jq -e 'all(.[]; .remarks != "☁️ Cloudflare CDN (XHTTP)")' <<<"$sub_u1_hidden" >/dev/null \
+  && ok_test "sub_json: --hide argo убирает профиль Argo CDN" || fail_test "sub_json hide argo"
+dash_build >/dev/null
+dtok=$(dash_token)
+[[ -s "$ut_dir/web/$dtok/index.html" ]] && grep -Fq 'vpn.test' "$ut_dir/web/$dtok/index.html" \
+  && ok_test "dash_build: HTML-дашборд собран" || fail_test "dash_build"
+printf '3.19.0\n' >"$AX_ETC/.latest"
+printf 'line 1\r\n\r\n\r\nline 2\r\nline 3\r\n' >"$AX_ETC/.latest-notes"
+rn=$(release_notes 3.19.0)
+[[ $rn == $'line 1\n\n\nline 2\nline 3' ]] && [[ -z $(release_notes 3.18.0) ]] \
+  && ok_test "release_notes: кэш по версии и пусто при несовпадении" || fail_test "release_notes"
+rns=$(printf 'first line\r\n\r\nsecond line\r\nthird line that is very long\r\n' | release_notes_short 35 10)
+[[ $rns == $'first line\n\nsecond line\nthird line…' ]] \
+  && ok_test "release_notes_short: убирает CR и обрезает по лимиту" || fail_test "release_notes_short"
+rm -rf "$ut_dir"
+
 echo
 echo "================================"
 echo "  ✅ пройдено: $PASS"

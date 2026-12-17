@@ -9,7 +9,7 @@ set -uo pipefail
 # bash >= 5.2: '&' в замене ${var//a/b} — спецсимвол; ссылки содержат '&'
 shopt -u patsub_replacement 2>/dev/null || true
 
-AX_VERSION="3.18.0"
+AX_VERSION="3.19.0"
 AX_REPO="cergo666/autoXRAY"
 XRAY_TESTED="v26.10.31"          # версия ядра, с которой этот релиз проверен тестами
 XRAY_RULES_MIN="v26.10.31"       # Freedom finalRules проверяет фактический адрес соединения
@@ -72,20 +72,69 @@ ver_gt() {
 # Последний релиз autoXRAY. Кэш /etc/autoxray/.latest обновляет cron (collect раз в 12 часов);
 # интерактивный запуск ходит в сеть только если кэша ещё нет (таймаут 3 с).
 latest_ax() { # [force|refresh]
-  local cache="$AX_ETC/.latest" mtime age tag tmp
+  local cache="$AX_ETC/.latest" notes="$AX_ETC/.latest-notes" mtime age resp tag body tmp
   mtime=$(stat -c %Y "$cache" 2>/dev/null) || mtime=0
   age=$(( $(date +%s) - mtime ))
   if [[ ${1:-} == refresh || ${1:-} == force && $age -gt 43200 || ! -f $cache ]]; then
-    tag=$("$CURL" -fsS --max-time 3 "$API/repos/$AX_REPO/releases/latest" 2>/dev/null | jq -r '.tag_name // empty' 2>/dev/null) || tag=''
+    resp=$("$CURL" -fsS --max-time 3 "$API/repos/$AX_REPO/releases/latest" 2>/dev/null) || resp=''
+    tag=$(jq -r '.tag_name // empty' <<<"$resp" 2>/dev/null) || tag=''
     if [[ -n $tag ]]; then
+      body=$(jq -r '.body // empty' <<<"$resp" 2>/dev/null | tr -d '\r') || body=''
       if mkdir -p "$AX_ETC" 2>/dev/null && tmp=$(mktemp "$cache.XXXXXX" 2>/dev/null); then
         { printf '%s\n' "${tag#v}" >"$tmp" && mv -f "$tmp" "$cache"; } 2>/dev/null || rm -f "$tmp"
+      fi
+      if [[ -n $body ]] && mkdir -p "$AX_ETC" 2>/dev/null && tmp=$(mktemp "$notes.XXXXXX" 2>/dev/null); then
+        { printf '%s\n' "$body" >"$tmp" && mv -f "$tmp" "$notes"; } 2>/dev/null || rm -f "$tmp"
+      elif [[ -z $body ]]; then
+        rm -f "$notes" 2>/dev/null || true
       fi
       printf '%s\n' "${tag#v}"
       return 0
     fi
   fi
   cat "$cache" 2>/dev/null
+}
+
+release_notes() { # <version> [--fetch]
+  local ver=${1#v} fetch=${2:-}
+  [[ -n $ver ]] || return 0
+  if [[ -r $AX_ETC/.latest && -r $AX_ETC/.latest-notes && $(cat "$AX_ETC/.latest" 2>/dev/null) == "$ver" ]]; then
+    tr -d '\r' <"$AX_ETC/.latest-notes" 2>/dev/null
+    return 0
+  fi
+  if [[ $fetch == --fetch && $ver =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    "$CURL" -fsS --max-time 5 "$API/repos/$AX_REPO/releases/tags/v$ver" 2>/dev/null \
+      | jq -r '.body // empty' 2>/dev/null | tr -d '\r' || true
+  fi
+}
+
+release_notes_short() { # [max_chars] [max_lines]
+  local max_c=${1:-1200} max_l=${2:-20}
+  tr -d '\r' | awk -v maxc="$max_c" -v maxl="$max_l" '
+    /^[[:space:]]*$/ { if (!blank && out != "") { blank=1 } ; next }
+    {
+      if (blank && lines > 0) {
+        if (lines + 1 > maxl || length(out) + 1 > maxc) { trunc=1; exit }
+        out = out "\n"; lines++
+      }
+      blank=0
+      line = $0
+      if (lines + 1 > maxl) { trunc=1; exit }
+      if (length(out) + (lines > 0 ? 1 : 0) + length(line) > maxc) {
+        rem = maxc - length(out) - (lines > 0 ? 1 : 0)
+        if (rem > 10) out = out (lines > 0 ? "\n" : "") substr(line, 1, rem - 1) "…"
+        else trunc=1
+        exit
+      }
+      out = out (lines > 0 ? "\n" : "") line
+      lines++
+    }
+    END {
+      if (out != "") {
+        if (trunc && substr(out, length(out)) != "…") out = out "\n…"
+        printf "%s\n", out
+      }
+    }'
 }
 
 update_banner() {
@@ -272,7 +321,10 @@ $s[0] as $S
       [
         {tag: "direct", protocol: "freedom", settings: {}, streamSettings: {sockopt: {domainStrategy: "ForceIPv4"}}},
         {tag: "block", protocol: "blackhole"},
-        {tag: "block-bt", protocol: "blackhole"}
+        {tag: "block-bt", protocol: "blackhole"},
+        {tag: "block-ads", protocol: "blackhole"},
+        {tag: "block-spy", protocol: "blackhole"},
+        {tag: "block-ipcheck", protocol: "blackhole"}
       ]
       + (if $W.registered == true and ($W.transport == "masque" or $W.transport == "masque-h2")
               and ($W.masque // null) != null then [masque_out($W)]
@@ -292,19 +344,29 @@ $s[0] as $S
     routing: {
       domainStrategy: "IPIfNonMatch",
       rules: (
-        [{inboundTag: ["api"], outboundTag: "api"}]
+        ([$U[] | select((.torrent // "off") == "warp") | .name]) as $bt_warp
+        | ([$U[] | select((.torrent // "off") == "direct" or ((.torrent // "off") == "warp" and ($warp_on | not))) | .name]) as $bt_dir
+        | ([$U[] | select(.ads == false) | .name]) as $no_ads
+        | ([$U[] | select(.all_warp == true) | .name]) as $warp_users
+        | [{inboundTag: ["api"], outboundTag: "api"}]
         + ban_rules
         + [
           {ip: ["geoip:private"], outboundTag: "block"},
-          {port: "25, 135, 137-139, 445", outboundTag: "block"},
-          {protocol: ["bittorrent"], outboundTag: "block-bt"}
+          {port: "25, 135, 137-139, 445", outboundTag: "block"}
         ]
-        + rule_if({domain: geo(["geosite:category-ads", "geosite:win-spy", "geosite:private"]), outboundTag: "block"})
+        + (if $warp_on and ($bt_warp | length) > 0 then [{protocol: ["bittorrent"], user: $bt_warp, outboundTag: "warp"}] else [] end)
+        + (if ($bt_dir | length) > 0 then [{protocol: ["bittorrent"], user: $bt_dir, outboundTag: "direct"}] else [] end)
+        + [{protocol: ["bittorrent"], outboundTag: "block-bt"}]
+        + (if ($no_ads | length) > 0 then rule_if({domain: geo(["geosite:category-ads"]), user: $no_ads, outboundTag: "direct"}) else [] end)
+        + rule_if({domain: geo(["geosite:private"]), outboundTag: "block"})
+        + rule_if({domain: geo(["geosite:category-ads"]), outboundTag: "block-ads"})
+        + rule_if({domain: geo(["geosite:win-spy"]), outboundTag: "block-spy"})
         + (if $warp_on then
              [{domain: (["full:one.one.one.one"] + ($W.domains // []) + (if $ru then geo(ru_domains) else [] end)), outboundTag: "warp"}]
              + (if $ru then [{ip: ["geoip:ru"], outboundTag: "warp"}] else [] end)
            else [] end)
-        + [{outboundTag: "block", domain: ["ifconfig.me", "checkip.amazonaws.com", "pify.org", "2ip.io", "geosite:category-ip-geo-detect"]}]
+        + [{outboundTag: "block-ipcheck", domain: ["ifconfig.me", "checkip.amazonaws.com", "pify.org", "2ip.io", "geosite:category-ip-geo-detect"]}]
+        + (if $warp_on and ($warp_users | length) > 0 then [{user: $warp_users, outboundTag: "warp"}] else [] end)
       )
     }
   }
@@ -712,7 +774,8 @@ def xl($S; $id; $u; $tag): "vless://\(route_uuid($u.uuid; $id))@\($S.domain):443
   else
     (if visible($u; "xhttp") then "VLESS XHTTP TLS stream-up|vless://\($u.uuid)@\($S.domain):443?security=tls&alpn=h2&type=xhttp&mode=stream-up&path=%2F\($S.paths.xhttp)&extra=\($ex)&sni=\($S.domain)&fp=\($S.fingerprint)#vlessXHTTPtls-\($u.name)" else empty end),
     (if visible($u; "vision") then "VLESS RAW TLS VISION|vless://\($u.uuid)@\($S.domain):443?security=tls&type=tcp&headerType=&path=&host=&flow=xtls-rprx-vision&sni=\($S.domain)&fp=\($S.fingerprint)&spx=%2F#vlessRAWtlsVision-\($u.name)" else empty end),
-    (if visible($u; "hy2") then "HYSTERIA2|hy2://\($u.hy2)@\($S.domain):443/?sni=\($S.domain)&alpn=h3\(if hop($S) then "&mport=" + hop($S) else "" end)#Hysteria2-\($u.name)" else empty end)
+    (if visible($u; "hy2") then "HYSTERIA2|hy2://\($u.hy2)@\($S.domain):443/?sni=\($S.domain)&alpn=h3\(if hop($S) then "&mport=" + hop($S) else "" end)#Hysteria2-\($u.name)" else empty end),
+    (if (($S.argo.host // "") != "" and visible($u; "argo")) then "☁️ Cloudflare CDN (XHTTP)|vless://\($u.uuid)@\($S.argo.host):443?security=tls&alpn=h2&type=xhttp&mode=stream-up&path=%2F\($S.paths.xhttp)&extra=\($ex)&sni=\($S.argo.host)&fp=\($S.fingerprint)#CloudflareCDN-\($u.name)" else empty end)
   end
 JQ
 )
@@ -780,6 +843,9 @@ def client_auto($proxies; $remark; $ru_direct; $R):
 
 # строка статуса: профиль без соединения, в названии остаток трафика и срок
 def client_status($text; $R): client({tag: "proxy", protocol: "blackhole"}; $text; false; $R);
+def apply_user_prefs($u):
+  (if ($u.torrent // "off") != "off" then .routing.rules |= map(select(.protocol != ["bittorrent"])) else . end)
+  | (if $u.ads == false then .routing.rules |= map(if (.domain // []) | index("geosite:category-ads") then .domain |= map(select(. != "geosite:category-ads")) else . end) else . end);
 JQ
 )
 
@@ -815,11 +881,16 @@ CLIENT_DIRECT_TAIL=$(cat <<'JQ'
                  # смена портов: нужен клиент с Xray 26.9.9+, старое ядро не знает udphop и не запустит профиль
                  + (if hop($S) then {udp: [{type: "udphop", settings: {mode: "intervalRemote", interval: "30", remotePorts: hop($S)}}]} else {} end))
    }} as $hy2
-| ([{kind: "xhttp", name: "🇪🇺 VLESS XHTTP TLS stream-up", out: $xhttp},
+| (([{kind: "xhttp", name: "🇪🇺 VLESS XHTTP TLS stream-up", out: $xhttp},
     {kind: "vision", name: "🇪🇺 VLESS RAW TLS VISION", out: $vision},
-    {kind: "hy2", name: "🇪🇺 HYSTERIA2", out: $hy2}] | map(select(visible($u; .kind)))) as $V
-| ($V | map(client(.out; .name; $ru_direct; $R)))
-  + (if ($V | length) > 1 then [client_auto($V | map(.out + {tag: ("proxy-" + .kind)}); "🧭 Авто: само выбирает быстрый протокол"; $ru_direct; $R)] else [] end)
+    {kind: "hy2", name: "🇪🇺 HYSTERIA2", out: $hy2}]
+   + (if ($S.argo.host // "") != "" then
+       [{kind: "argo", name: "☁️ Cloudflare CDN (XHTTP)",
+         out: ($xhttp | .settings.vnext[0].address = $S.argo.host | .streamSettings.tlsSettings.serverName = $S.argo.host)}]
+     else [] end)) | map(select(visible($u; .kind)))) as $V
+| (($V | map(client(.out; .name; $ru_direct; $R)))
+  + (if ($V | length) > 1 then [client_auto($V | map(.out + {tag: ("proxy-" + .kind)}); "🧭 Авто: само выбирает быстрый протокол"; $ru_direct; $R)] else [] end))
+  | map(apply_user_prefs($u))
   + (if ($S.sub.statusnode // false) then [client_status(statustext($u); $R)] else [] end)
 JQ
 )
@@ -1103,7 +1174,7 @@ render_nginx() { (
   [[ $(st '.telegram.enabled // false') == true ]] && fb=$FALLBACK_PROXY
   out=$(<"$tpl") || return 1
   local rb=""
-  if [[ ( -n $(report_users) && -n $(st '.reports.token // empty') ) || -n $(st '.fail2ban.report_token // empty') ]]; then
+  if [[ ( -n $(report_users) && -n $(st '.reports.token // empty') ) || -n $(st '.fail2ban.report_token // empty') || -n $(st '.dashboard.token // empty') ]]; then
     rb="    # отчёты о посещениях (секретный адрес; включаются у пользователей: autoxray user set <имя> --report on)
     location = /r/ {
         return 404;
@@ -1248,7 +1319,7 @@ cmd_user_del() {
 cmd_user_set() {
   need_root; need_state
   local name=${1:-} report_after=""; user_must "$name" >/dev/null; shift
-  (($#)) || die "Укажите параметры: --report on|off | --limit ГБ | --days N | --ips N | --devices N | --trust IP|сеть | --untrust IP|all | --ru direct|server | --reset monthly|weekly|never | --hide hy2|xhttp|vision | --show протокол|all | --note текст | --tags a,b | --enable | --disable | --reset-traffic"
+  (($#)) || die "Укажите параметры: --report on|off | --limit ГБ | --days N | --ips N | --devices N | --trust IP|сеть | --untrust IP|all | --ru direct|server | --reset monthly|weekly|never | --hide hy2|xhttp|vision|argo | --show протокол|all | --note текст | --tags a,b | --enable | --disable | --reset-traffic"
   while (($#)); do
     case $1 in
       --limit)  [[ $# -ge 2 ]] && is_num "$2" || die "--limit <ГБ> (0 — без лимита)"
@@ -1264,11 +1335,19 @@ cmd_user_set() {
                 st_edit --arg n "$name" --argjson v "$2" '(.users[] | select(.name == $n) | .devices) = $v'; shift 2 ;;
       --ru)     [[ ${2:-} =~ ^(direct|server)$ ]] || die "--ru direct|server"
                 st_edit --arg n "$name" --arg v "$2" '(.users[] | select(.name == $n) | .ru) = $v'; shift 2 ;;
-      --hide)   [[ ${2:-} =~ ^(xhttp|vision|hy2)$ ]] || die "--hide xhttp|vision|hy2 (протокол пропадёт из подписок этого пользователя, на сервере он остаётся)"
+      --torrent) [[ ${2:-} =~ ^(off|direct|warp)$ ]] || die "--torrent off|direct|warp"
+                st_edit --arg n "$name" --arg v "$2" '(.users[] | select(.name == $n) | .torrent) = $v'; shift 2 ;;
+      --ads)    [[ ${2:-} =~ ^(on|off)$ ]] || die "--ads on|off"
+                local av=true; [[ $2 == off ]] && av=false
+                st_edit --arg n "$name" --argjson v "$av" '(.users[] | select(.name == $n) | .ads) = $v'; shift 2 ;;
+      --warp)   [[ ${2:-} =~ ^(auto|all)$ ]] || die "--warp auto|all"
+                local wv=false; [[ $2 == all ]] && wv=true
+                st_edit --arg n "$name" --argjson v "$wv" '(.users[] | select(.name == $n) | .all_warp) = $v'; shift 2 ;;
+      --hide)   [[ ${2:-} =~ ^(xhttp|vision|hy2|argo)$ ]] || die "--hide xhttp|vision|hy2|argo (профиль пропадёт из подписок этого пользователя, на сервере он остаётся)"
                 local left; left=$(jq -r --arg n "$name" --arg k "$2" --arg m "$(mode)" '.users[] | select(.name == $n) | ((.hide // []) + [$k] | unique) as $h | (if $m == "bridge" then ["xhttp","vision"] else ["xhttp","vision","hy2"] end) - $h | length' "$STATE")
                 [[ $left -ge 1 ]] || die "Нельзя скрыть все протоколы: у пользователя не останется ни одного профиля."
                 st_edit --arg n "$name" --arg k "$2" '(.users[] | select(.name == $n) | .hide) = ((((.users[] | select(.name == $n) | .hide) // []) + [$k]) | unique)'; shift 2 ;;
-      --show)   [[ ${2:-} =~ ^(xhttp|vision|hy2|all)$ ]] || die "--show xhttp|vision|hy2|all"
+      --show)   [[ ${2:-} =~ ^(xhttp|vision|hy2|argo|all)$ ]] || die "--show xhttp|vision|hy2|argo|all"
                 if [[ $2 == all ]]; then st_edit --arg n "$name" '(.users[] | select(.name == $n) | .hide) = []'
                 else st_edit --arg n "$name" --arg k "$2" '(.users[] | select(.name == $n) | .hide) = (((.users[] | select(.name == $n) | .hide) // []) - [$k])'; fi; shift 2 ;;
       --note)   [[ $# -ge 2 ]] || die "--note <текст> (пустой убирает)"
@@ -1718,7 +1797,7 @@ trim_logs() {
     [[ -f $f ]] || continue
     if [[ $limited == 0 ]] || [[ $(stat -c %s "$f") -gt $max ]]; then : >"$f"; fi
   done
-  for f in "${F2B_404_LOG:-/var/log/nginx/autoxray-404.log}" "${F2B_SNI_LOG:-/var/log/nginx/autoxray-sni.log}"; do
+  for f in "${F2B_404_LOG:-/var/log/nginx/autoxray-404.log}" "${F2B_SNI_LOG:-/var/log/nginx/autoxray-sni.log}" "${F2B_SCAN_LOG:-/var/log/nginx/autoxray-scanner.log}"; do
     [[ -f $f ]] || continue
     if [[ $(stat -c %s "$f") -gt 10485760 ]]; then
       local tmp; tmp=$(mktemp) && tail -n 2000 "$f" >"$tmp" && cat "$tmp" >"$f" && rm -f "$tmp"
@@ -2265,12 +2344,13 @@ F2B_WEB_JAIL="${AX_F2B_WEB_JAIL:-/etc/fail2ban/jail.d/92-autoxray-web.local}"
 F2B_FILTER_DIR="${AX_F2B_FILTER_DIR:-/etc/fail2ban/filter.d}"
 F2B_404_LOG="${AX_F2B_404_LOG:-/var/log/nginx/autoxray-404.log}"
 F2B_SNI_LOG="${AX_F2B_SNI_LOG:-/var/log/nginx/autoxray-sni.log}"
+F2B_SCAN_LOG="${AX_F2B_SCAN_LOG:-/var/log/nginx/autoxray-scanner.log}"
 
 f2b_setup_web_jails() {
   command -v fail2ban-client >/dev/null 2>&1 || die "Fail2ban не установлен. Сначала выполните: autoxray setup-fail2ban"
-  local f404="$F2B_FILTER_DIR/autoxray-404.conf" fsni="$F2B_FILTER_DIR/autoxray-sni.conf" dir f
-  mkdir -p -- "$F2B_FILTER_DIR" "${F2B_WEB_JAIL%/*}" "$(dirname "$F2B_404_LOG")" "$(dirname "$F2B_SNI_LOG")" || return 1
-  for f in "$F2B_404_LOG" "$F2B_SNI_LOG"; do
+  local f404="$F2B_FILTER_DIR/autoxray-404.conf" fsni="$F2B_FILTER_DIR/autoxray-sni.conf" fscan="$F2B_FILTER_DIR/autoxray-scanner.conf" dir f
+  mkdir -p -- "$F2B_FILTER_DIR" "${F2B_WEB_JAIL%/*}" "$(dirname "$F2B_404_LOG")" "$(dirname "$F2B_SNI_LOG")" "$(dirname "$F2B_SCAN_LOG")" || return 1
+  for f in "$F2B_404_LOG" "$F2B_SNI_LOG" "$F2B_SCAN_LOG"; do
     [[ -e $f ]] || ( umask 022; : >"$f" )
     chmod 644 "$f" 2>/dev/null || true
     if id -u www-data >/dev/null 2>&1; then chown www-data:adm "$f" 2>/dev/null || chown www-data "$f" 2>/dev/null || true; fi
@@ -2280,16 +2360,23 @@ f2b_setup_web_jails() {
   tmp=$(mktemp -- "$dir/.autoxray-f404.XXXXXX") || return 1
   ( umask 022; cat <<'EOF' >"$tmp"
 [Definition]
-failregex = ^\S+ ip=<HOST> status=404 host="[^"]*" req="(?:GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH) (?!/(?:favicon\.ico|robots\.txt|apple-touch-icon[^ ]*)\s)[^"]*" ua="[^"]*"$
+failregex = ^\s*ip=<HOST> status=404 host="[^"]*" req="(?:GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH) (?!/(?:favicon\.ico|robots\.txt|apple-touch-icon[^ ]*)\s).*" ua=".*"$
 EOF
   ) && mv -fT -- "$tmp" "$f404" || { rm -f -- "$tmp"; return 1; }
 
   tmp=$(mktemp -- "$dir/.autoxray-fsni.XXXXXX") || return 1
   ( umask 022; cat <<'EOF' >"$tmp"
 [Definition]
-failregex = ^\S+ ip=<HOST> status=444 host="[^"]*" req="[^"]*" ua="[^"]*"$
+failregex = ^\s*ip=<HOST> status=(?:444|400) host="[^"]*" req=".*" ua=".*"$
 EOF
   ) && mv -fT -- "$tmp" "$fsni" || { rm -f -- "$tmp"; return 1; }
+
+  tmp=$(mktemp -- "$dir/.autoxray-fscan.XXXXXX") || return 1
+  ( umask 022; cat <<'EOF' >"$tmp"
+[Definition]
+failregex = ^\s*ip=<HOST> status=(?:444|403|400|404) host="[^"]*" req=".*" ua=".*"$
+EOF
+  ) && mv -fT -- "$tmp" "$fscan" || { rm -f -- "$tmp"; return 1; }
 
   tmp=$(mktemp -- "${F2B_WEB_JAIL%/*}/.autoxray-web.XXXXXX") || return 1
   ( umask 022; cat <<EOF >"$tmp"
@@ -2309,6 +2396,18 @@ bantime.maxtime = 30d
 enabled = true
 filter = autoxray-sni
 logpath = $F2B_SNI_LOG
+port = 80,443
+banaction = nftables[type=multiport]
+maxretry = 1
+findtime = 10m
+bantime = 24h
+bantime.increment = true
+bantime.maxtime = 30d
+
+[autoxray-scanner]
+enabled = true
+filter = autoxray-scanner
+logpath = $F2B_SCAN_LOG
 port = 80,443
 banaction = nftables[type=multiport]
 maxretry = 1
@@ -2446,10 +2545,11 @@ def clean(s, limit=120):
     s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(s or "")).strip()
     return s[:limit]
 
-ips = [x for x in sys.argv[4:] if x]
+ips = [x for x in sys.argv[5:] if x]
 port_def = clean(sys.argv[1] or "22", 32)
 log_404 = sys.argv[2]
 log_sni = sys.argv[3]
+log_scan = sys.argv[4]
 if not ips:
     print("{}")
     sys.exit(0)
@@ -2500,8 +2600,60 @@ for line in sys.stdin:
         elif "authenticating user" in line:
             r["reason"] = r["reason"] or "Обрыв при авторизации"
 
+def classify_scanner(ua, req_path):
+    u = (ua or "").lower()
+    p = (req_path or "").lower()
+    if u.startswith("ptr:"):
+        return "Сканер (PTR): " + ua[4:]
+    ua_rules = (
+        ("censys", "Сканер: Censys"),
+        ("genomecrawlerd", "Сканер: GenomeCrawlerd (Nokia)"),
+        ("nokia.com/genomecrawler", "Сканер: GenomeCrawlerd (Nokia)"),
+        ("docs.getodin.com", "Сканер: Odin"),
+        ("odin", "Сканер: Odin"),
+        ("infrawat", "Сканер: Infrawatch"),
+        ("morado-research", "Сканер: Morado-Research"),
+        ("research-scanner", "Сканер: Research-Scanner"),
+        ("favicon-internet-scanner", "Сканер: Research-Scanner"),
+        ("netcraftsurveyagent", "Сканер: Netcraft"),
+        ("visionheight.com", "Сканер: Visionheight"),
+        ("forestengine", "Сканер: ForestEngine"),
+        ("internet-measurement.com", "Сканер: InternetMeasurement"),
+        ("modatscanner", "Сканер: Modat.io"),
+        ("flowiqlabsbot", "Сканер: FlowIQ Labs"),
+        ("criminalip", "Сканер: CriminalIP"),
+        ("virustotalcloud", "Сканер: VirusTotal"),
+        ("palo alto networks", "Сканер: Palo Alto Cortex Xpanse"),
+        ("apcosysbot", "Сканер: ApcosysBot"),
+        ("assetnote", "Сканер: Assetnote"),
+        ("cyberconvoyscout", "Сканер: CyberConvoyScout"),
+        ("pbx-scanner", "Сканер: PBX-Scanner"),
+        ("zgrab", "Сканер: ZGrab"),
+        ("ivre-masscan", "Сканер: Masscan/IVRE"),
+        ("masscan", "Сканер: Masscan"),
+        ("libredtail-http", "Сканер: LibreDtail"),
+        ("php2shell", "Сканер: php2shell"),
+        ("nemesiis-go", "Сканер: nemesiis-go"),
+        ("nuclei", "Сканер: Nuclei"),
+        ("sqlmap", "Сканер: SQLMap"),
+        ("nikto", "Сканер: Nikto"),
+        ("acunetix", "Сканер: Acunetix"),
+        ("wpscan", "Сканер: WPScan"),
+        ("mozlila", "Поддельный User-Agent"),
+        ("bulid", "Поддельный User-Agent"),
+        ("moblie", "Поддельный User-Agent"),
+    )
+    for needle, label in ua_rules:
+        if needle in u:
+            return label
+    if any(k in p for k in ("/bins/", "/bot.", "/lol.", "/kitty.", "/systemcl/", "morte.", "bin.arm", "bin.sh4")):
+        return "IoT-ботнет / Mirai"
+    if any(k in p for k in (".env", "wp-config", "wp-login", "xmlrpc.php", ".git/config", ".svn/wc.db", ".aws", "/cgi-bin/", "setup.cgi", "boaform/admin", "+cscoe+", "eval-stdin.php", "id_rsa", "/@fs")):
+        return "Атака / эксплойт"
+    return ""
+
 re_web = re.compile(r"^\S+\s+ip=([^\s]+)\s+status=(\d+)\s+host=\"([^\"]*)\"\s+req=\"([^\"]*)\"\s+ua=\"([^\"]*)\"")
-for path, jail_name, reason_txt in ((log_sni, "autoxray-sni", "Неверный/пустой SNI или Host"), (log_404, "autoxray-404", "Сканирование директорий (404)")):
+for path, jail_name, reason_txt in ((log_404, "autoxray-404", "Сканирование директорий (404)"), (log_sni, "autoxray-sni", "Неверный/пустой SNI или Host"), (log_scan, "autoxray-scanner", "Сканер / атака")):
     if not path or not os.path.isfile(path) or not os.access(path, os.R_OK):
         continue
     try:
@@ -2515,7 +2667,6 @@ for path, jail_name, reason_txt in ((log_sni, "autoxray-sni", "Неверный/
                     continue
                 r = res[ip]
                 r["jail"] = jail_name
-                r["reason"] = reason_txt
                 r["port"] = "443"
                 r["attempts"] += 1
                 r["host"] = clean(host, 80) or "(пустой)"
@@ -2525,6 +2676,13 @@ for path, jail_name, reason_txt in ((log_sni, "autoxray-sni", "Неверный/
                     r["paths"].append(req_path)
                 if ua and ua != "-":
                     r["client"] = clean(ua, 96)
+                cls = classify_scanner(ua, req_path)
+                if cls:
+                    r["reason"] = cls
+                elif st_code == "400":
+                    r["reason"] = "Некорректный TLS/HTTP запрос (400)"
+                else:
+                    r["reason"] = reason_txt
                 r["sample"] = clean(line, 160)
     except OSError:
         pass
@@ -2537,7 +2695,114 @@ for ip, r in res.items():
             r["reason"] = "Подозрительная активность"
         out[ip] = r
 print(json.dumps(out, ensure_ascii=False))
-' "$ssh_port" "$F2B_404_LOG" "$F2B_SNI_LOG" "$@" 2>/dev/null || echo '{}'
+' "$ssh_port" "$F2B_404_LOG" "$F2B_SNI_LOG" "$F2B_SCAN_LOG" "$@" 2>/dev/null || echo '{}'
+}
+
+f2b_scan_ptr_check() {
+  [[ -f $F2B_WEB_JAIL && -z ${AX_F2B_NO_PTR:-} && -s $F2B_404_LOG ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  local cache="${AX_F2B_PTR_CACHE:-${AX_LIB:-/var/lib/autoxray}/f2b-ptr-cache.json}" ptr_map="${AX_F2B_PTR_MAP:-}"
+  local matches ip ptr label ts
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  matches=$(python3 - "$F2B_404_LOG" "$cache" "$ptr_map" "$(now)" <<'PY'
+import json, os, re, socket, sys
+
+log_404, cache_path, ptr_map_path, now_s = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+try:
+    with open(cache_path, "r") as fh:
+        cache = json.load(fh)
+except Exception:
+    cache = {}
+cache = {k: v for k, v in cache.items() if isinstance(v, (int, float)) and now_s - v < 86400}
+
+ptr_map = {}
+if ptr_map_path and os.path.isfile(ptr_map_path):
+    try:
+        with open(ptr_map_path, "r") as fh:
+            ptr_map = json.load(fh)
+    except Exception:
+        ptr_map = {}
+
+ips = []
+seen = set()
+re_ip = re.compile(r"\bip=([^\s]+)")
+try:
+    with open(log_404, "r", errors="replace") as fh:
+        lines = fh.readlines()[-200:]
+    for line in reversed(lines):
+        m = re_ip.search(line)
+        if not m:
+            continue
+        ip = m.group(1)
+        if ip not in seen and ip not in cache:
+            seen.add(ip)
+            ips.append(ip)
+            if len(ips) >= 10:
+                break
+except OSError:
+    sys.exit(0)
+
+patterns = (
+    (".censys-scanner.com", "Censys"),
+    (".shadowserver.io", "Shadowserver"),
+    (".onyphe.net", "OnyPhe"),
+    (".binaryedge.ninja", "BinaryEdge"),
+    (".stretchoid.com", "Stretchoid"),
+    (".recordedfuture.com", "RecordedFuture"),
+    (".group-ib.com", "GroupIB"),
+    (".intrinsec.com", "IntrinSec"),
+    (".internetdata.io", "InternetData"),
+    (".internet-albedo.net", "InternetAlbedo"),
+    (".academyforinternetresearch.org", "AcademyForInternetResearch"),
+    (".reflection.ai", "Reflection AI"),
+    (".internet-census.org", "Internet-Census"),
+    (".bufferover.run", "BufferOverRun"),
+    (".deepfield.net", "GenomeCrawlerd"),
+    (".expanse.co", "Cortex Xpanse"),
+    ("security.criminalip.com", "CriminalIP"),
+    (".scanner.modat.io", "Modat.io"),
+    (".visionheight.com", "Visionheight"),
+    ("internet-measurement.com", "InternetMeasurement"),
+    ("infrawat.ch", "Infrawatch"),
+    (".apcosys.cc", "ApcosysBot"),
+    ("shodan", "Shodan"),
+    ("scanner", "Scanner-PTR"),
+    ("scanning", "Scanner-PTR"),
+)
+
+socket.setdefaulttimeout(1.5)
+for ip in ips:
+    cache[ip] = now_s
+    ptr = ptr_map.get(ip)
+    if ptr is None and not ptr_map_path:
+        try:
+            ptr = socket.gethostbyaddr(ip)[0]
+        except Exception:
+            ptr = ""
+    ptr_l = (ptr or "").lower().rstrip(".")
+    if not ptr_l:
+        continue
+    for pat, label in patterns:
+        if pat in ptr_l:
+            print(f"{ip}\t{ptr_l}\t{label}")
+            break
+
+try:
+    os.makedirs(os.path.dirname(cache_path) or ".", exist_ok=True)
+    with open(cache_path + ".tmp", "w") as fh:
+        json.dump(cache, fh)
+    os.replace(cache_path + ".tmp", cache_path)
+except OSError:
+    pass
+PY
+  ) || return 0
+  [[ -n $matches ]] || return 0
+  mkdir -p -- "$(dirname "$F2B_SCAN_LOG")" 2>/dev/null || true
+  while IFS=$'\t' read -r ip ptr label; do
+    [[ -n $ip && -n $ptr ]] || continue
+    f2b_client set autoxray-scanner banip "$ip" >/dev/null 2>&1 || true
+    printf '%s ip=%s status=403 host="%s" req="PTR %s" ua="PTR:%s"\n' "$ts" "$ip" "$ptr" "$ptr" "$label" >>"$F2B_SCAN_LOG" 2>/dev/null || true
+  done <<<"$matches"
 }
 
 f2b_stats_collect() {
@@ -2552,10 +2817,11 @@ f2b_stats_collect() {
   local cf=${counts[0]} tf=${counts[1]} cb=${counts[2]} tb=${counts[3]}
   local all_banned="$banned"
   jail_map=$(printf '%s\n' "$banned" | jq -Rn '[inputs | select(length > 0) | {key: ., value: "sshd"}] | from_entries')
+  f2b_scan_ptr_check || true
   if [[ -f $F2B_WEB_JAIL ]]; then
     local wj ws wb wc
     local -a wcounts=()
-    for wj in autoxray-404 autoxray-sni; do
+    for wj in autoxray-404 autoxray-sni autoxray-scanner; do
       ws=$(f2b_client status "$wj" 2>/dev/null) || continue
       wc=$(awk '/Currently failed:|Total failed:|Currently banned:|Total banned:/ && $NF ~ /^[0-9]+$/ {print $NF}' <<<"$ws")
       mapfile -t wcounts <<<"$wc"
@@ -2722,7 +2988,7 @@ f2b_report_build() {
     info='{}'
   fi
   data=$(jq -c '{totals: (.totals // {}), active_ips: (.active_ips // []), days: (.days // {}), ips: (.ips // {}), events: (.events // [])}' "$F2B_STATS")
-  parts=$(jq -c --argjson info "$info" --arg cut "$(date -d '-6 days' +%F)" '
+  parts=$(jq -c --argjson info "$info" --arg cut "$(date -d '-6 days' +%F)" --argjson now "$(now)" '
     def esc: tostring | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;") | gsub("\""; "&quot;");
     def flag: if (. // "") | test("^[A-Z]{2}$") then ([explode[] | . + 127397] | implode) else "" end;
     def infotxt($i): ($i // {}) as $x
@@ -2749,13 +3015,15 @@ f2b_report_build() {
     | {
         kpi: ([["Активных банов", ($act | length)], ["Банов за 7д", $bans], ["Уникальных IP", ($ipmap | length)], ["Ошибок входа", $failed]]
               | map("<div class=\"kpi\"><b>\(.[1])</b><span>\(.[0])</span></div>") | join("")),
-        days: (if ($d30 | length) > 0 then ($d30 | map("<i title=\"\(.key): \(.value.bans // 0)\" style=\"height:\([3, ((.value.bans // 0) * 100 / $dm)] | max)%\"></i>") | join("")) else "<div class=\"empty\" style=\"width:100%\">Нет данных</div>" end),
+        days: ([range(30) | ($now - (29 - .) * 86400 | strftime("%Y-%m-%d"))] as $cal
+               | ([ $cal[] as $k | ($days[$k].bans // 0) ] | max // 1 | if . < 1 then 1 else . end) as $cm
+               | ($cal | map(($days[.].bans // 0) as $v | "<i class=\"\(if $v > 0 then "on" else "" end)\" title=\"\(.): \($v)\" style=\"height:\(if $v > 0 then ([4, ($v * 100 / $cm)] | max) else 3 end)%\"></i>") | join(""))),
         ips: (if ($ipmap | length) == 0 then "<div class=\"empty\">Нет данных</div>"
               else ($ipmap | to_entries | sort_by(-.value) | .[:30] | map(
                 .key as $ip | ($allips[$ip] // {}) as $m | (infotxt($info[$ip])) as $inf
                 | ($m.jail // "sshd") as $jl
-                | (if $jl == "autoxray-404" then "404" elif $jl == "autoxray-sni" then "SNI" else "SSH" end) as $jlbl
-                | ($jl == "autoxray-404" or $jl == "autoxray-sni") as $isweb
+                | (if $jl == "autoxray-404" then "404" elif $jl == "autoxray-sni" then "SNI" elif $jl == "autoxray-scanner" then "SCAN" else "SSH" end) as $jlbl
+                | ($jl == "autoxray-404" or $jl == "autoxray-sni" or $jl == "autoxray-scanner") as $isweb
                 | "<details><summary><div class=\"ipmain\"><span class=\"ipcode\">\($ip | esc)</span><span class=\"badge jail\">\($jlbl)</span>"
                   + (if ($act | index($ip)) != null then "<span class=\"badge act\">активен</span>" else "<span class=\"badge exp\">истёк</span>" end)
                   + (if $inf != "" then "<small class=\"info\">\($inf | esc)</small>" else "" end)
@@ -2895,6 +3163,7 @@ cmd_fail2ban() {
         if [[ -f $F2B_WEB_JAIL ]]; then
           f2b_client set autoxray-404 unbanip "$norm" >/dev/null 2>&1 || true
           f2b_client set autoxray-sni unbanip "$norm" >/dev/null 2>&1 || true
+          f2b_client set autoxray-scanner unbanip "$norm" >/dev/null 2>&1 || true
         fi
         f2b_stats_record_event unban "$norm" cli
         ok "✅ $norm разблокирован."
@@ -3070,7 +3339,7 @@ REPORT_MERGE_JQ='
         else
           $r[3] as $src | $r[4] as $host
           | .total += $c | .hours[($r[2] | tonumber)] += $c
-          | (if ($r[6] == "block" or $r[6] == "block-bt") then .blocked += $c else . end)
+          | (if ($r[6] == "block" or $r[6] == "block-bt" or $r[6] == "block-ads" or $r[6] == "block-spy" or $r[6] == "block-ipcheck") then .blocked += $c else . end)
           | .hosts[$host] += $c | .ports[$r[5]] += $c | .out[$r[6]] += $c
           | .src[$src].n += $c
           | .src[$src].first = ([(.src[$src].first // $r[8]), $r[8]] | min)
@@ -3207,8 +3476,8 @@ def pct($v; $t): if $t > 0 then ((($v * 1000 / $t) | round) / 10) else 0 end;
 def rows($list; $total; f): if ($list | length) == 0 then "<div class=\"empty\">Нет данных</div>"
   else $list[0].value as $max
     | ($list | map("<div class=\"row\"><div class=\"name\">\(.key | f)</div><div class=\"val\">\(.value) · \(pct(.value; $total))%</div><div class=\"track\"><i style=\"width:\(.value * 100 / $max)%\"></i></div></div>") | join("")) end;
-def col: ({"direct": "var(--accent)", "ax-policy-direct": "var(--accent)", "warp": "var(--accent2)", "block": "var(--bad)", "block-bt": "var(--bad)"})[.] // "var(--warn)";
-def oname: ({"direct": "напрямую с сервера", "ax-policy-direct": "напрямую (правило)", "warp": "через WARP", "block": "заблокировано", "block-bt": "заблокировано (BitTorrent)"})[.] // (. | esc);
+def col: ({"direct": "var(--accent)", "ax-policy-direct": "var(--accent)", "warp": "var(--accent2)", "block": "var(--bad)", "block-bt": "#ff6b6b", "block-ads": "#ff9f43", "block-spy": "#c56cf0", "block-ipcheck": "#feca57"})[.] // "var(--warn)";
+def oname: ({"direct": "напрямую с сервера", "ax-policy-direct": "напрямую (правило)", "warp": "через WARP", "block": "заблокировано (прочее)", "block-bt": "заблокировано (BitTorrent)", "block-ads": "заблокировано (реклама)", "block-spy": "заблокировано (телеметрия)", "block-ipcheck": "заблокировано (проверка IP)"})[.] // (. | esc);
 
 sort_by(.date) as $ALL
 | ($ALL | .[-7:]) as $D
@@ -3444,7 +3713,10 @@ bot_watch() {
   latest=$(bot_available_update)
   if [[ -n $latest && $(cat "$AX_ETC/.notified-version" 2>/dev/null) != "$latest" ]]; then
     printf '%s\n' "$latest" >"$AX_ETC/.notified-version"
-    bot_notify "🆕 Доступна версия autoXRAY <b>$latest</b> (у вас $AX_VERSION)." "$(bot_update_notice_kb "$latest")"
+    local notes msg="🆕 Доступна версия autoXRAY <b>$latest</b> (у вас $AX_VERSION)."
+    notes=$(release_notes "$latest" | release_notes_short 1200 18 || true)
+    [[ -n $notes ]] && msg+=$'\n\n<b>Что нового:</b>\n'"$(html_esc <<<"$notes")"
+    bot_notify "$msg" "$(bot_update_notice_kb "$latest")"
   fi
   if [[ $(st '.bot.backup_weekly // false') == true && -s $BACKUP_PASS_FILE ]] \
      && [[ $(( $(now) - $(stat -c %Y "$AX_ETC/.backup-sent" 2>/dev/null || echo 0) )) -gt 604800 ]]; then
@@ -3495,6 +3767,7 @@ cmd_collect() {
   apply_xray
   f2b_stats_collect || true
   [[ -n $(st '.fail2ban.report_token // empty' 2>/dev/null || true) ]] && { f2b_report_build || true; }
+  [[ -n $(st '.dashboard.token // empty' 2>/dev/null || true) ]] && { dash_build || true; }
   devices_collect | devices_notify
   render_subs
   bot_status_changes
@@ -4716,24 +4989,181 @@ cmd_warp() {
 
 # ------------------------------------------------------ служебные команды
 
+sys_metrics_json() {
+  local load="?" cores=1 mem_used=0 mem_tot=0 mem_pct=0 disk_used=0 disk_tot=0 disk_pct=0 up_sec=0 up_str="?"
+  [[ -r /proc/loadavg ]] && load=$(awk '{print $1}' /proc/loadavg)
+  command -v nproc >/dev/null 2>&1 && cores=$(nproc 2>/dev/null || echo 1)
+  if [[ -r /proc/meminfo ]]; then
+    read -r mem_tot mem_used mem_pct < <(awk '
+      /^MemTotal:/ {t=$2} /^MemAvailable:/ {a=$2}
+      END {
+        if (t > 0) {
+          u = t - a; printf "%d %d %d\n", int(t/1024), int(u/1024), int(u*100/t)
+        } else print "0 0 0"
+      }' /proc/meminfo)
+  fi
+  read -r disk_used disk_tot disk_pct < <(df -Pm / 2>/dev/null | awk 'NR==2 {gsub("%","",$5); printf "%d %d %d\n", int($3), int($2), int($5)}' || echo "0 0 0")
+  if [[ -r /proc/uptime ]]; then
+    up_sec=$(awk '{print int($1)}' /proc/uptime)
+    local ud=$((up_sec / 86400)) uh=$(( (up_sec % 86400) / 3600 )) um=$(( (up_sec % 3600) / 60 ))
+    if (( ud > 0 )); then up_str="${ud}д ${uh}ч"
+    elif (( uh > 0 )); then up_str="${uh}ч ${um}м"
+    else up_str="${um}м"; fi
+  fi
+  jq -nc --arg load "$load" --argjson cores "$cores" \
+    --argjson mu "$mem_used" --argjson mt "$mem_tot" --argjson mp "$mem_pct" \
+    --argjson du "$disk_used" --argjson dt "$disk_tot" --argjson dp "$disk_pct" \
+    --arg uptime "$up_str" \
+    '{load: $load, cores: $cores, mem_used_mb: $mu, mem_tot_mb: $mt, mem_pct: $mp, disk_used_mb: $du, disk_tot_mb: $dt, disk_pct: $dp, uptime: $uptime}'
+}
+
+xray_online_users() {
+  local raw=""
+  if command -v xray >/dev/null 2>&1; then
+    raw=$(xray api statsonline -s "$API_ADDR" 2>/dev/null || true)
+    if [[ -n $raw ]] && jq -e '.stat | length > 0' <<<"$raw" >/dev/null 2>&1; then
+      jq -r '.stat[] | select((.value | tonumber? // 0) > 0) | .name | split(">>>")[1] // empty' <<<"$raw" | sort -u
+      return 0
+    fi
+  fi
+  [[ -s $IPS ]] && jq -r --argjson now "$(now)" 'to_entries[] | select([.value[] | select(.last >= ($now - 600))] | length > 0) | .key' "$IPS" 2>/dev/null | sort -u || true
+}
+
+dash_token() {
+  local t
+  t=$(st '.dashboard.token // empty' 2>/dev/null || true)
+  if [[ -z $t ]]; then
+    t=$(rand 'A-Za-z0-9' 32)
+    st_edit --arg t "$t" '.dashboard.token = $t'
+  fi
+  printf '%s\n' "$t"
+}
+
+dash_url() { printf 'https://%s/r/%s/\n' "$(st .domain)" "$(dash_token)"; }
+
+dash_build() {
+  local tpl="$TPL_DIR/dashboard.html" tok dir sys onl_json users_json f2b_sum svcs_json data kpi_html svcs_html users_html f2b_html links_html out cert_days="?"
+  [[ -f $tpl ]] || { warn "Нет шаблона $tpl, дашборд не собран."; return 1; }
+  sys=$(sys_metrics_json)
+  onl_json=$(xray_online_users | jq -Rn '[inputs | select(length > 0)]')
+  if [[ -r /var/lib/xray/cert/fullchain.pem ]] && command -v openssl >/dev/null 2>&1; then
+    local ce; ce=$(openssl x509 -enddate -noout -in /var/lib/xray/cert/fullchain.pem 2>/dev/null | cut -d= -f2 || true)
+    [[ -n $ce ]] && cert_days=$(days_left "$(date -d "$ce" +%s)")
+  fi
+  svcs_json=$(
+    for s in xray nginx autoxray-bot fail2ban; do
+      if systemctl is-active --quiet "$s" 2>/dev/null; then printf '%s\t1\n' "$s"
+      elif systemctl list-unit-files "$s.service" 2>/dev/null | grep -q "$s"; then printf '%s\t0\n' "$s"; fi
+    done | jq -Rn '[inputs | split("\t") | {name: .[0], ok: (.[1] == "1")}]'
+  )
+  users_json=$(jq_state --argjson onl "$onl_json" --slurpfile ips <( [[ -s $IPS ]] && cat "$IPS" || echo '{}' ) --slurpfile dev <( [[ -s $DEVICES ]] && cat "$DEVICES" || echo '{}' ) "$JQ_DEFS"'
+    [.users[] | .name as $un | {
+      name: .name,
+      status: status(.),
+      online: ($onl | index($un) != null),
+      used: used(.),
+      limit: (.limit // 0),
+      expire: (.expire // 0),
+      expire_str: (if (.expire // 0) > 0 then ((.expire | todateiso8601) | .[0:10]) else "∞" end),
+      ru: (.ru // "direct"),
+      torrent: (.torrent // "off"),
+      ads: (if .ads == false then false else true end),
+      all_warp: (.all_warp == true),
+      note: (.note // ""),
+      tags: (.tags // []),
+      ips_str: (if (.ip_limit // 0) > 0 then (((($ips[0][$un] // {}) | [to_entries[] | select(.value.last >= ($now - 600))] | length) | tostring) + "/" + (.ip_limit | tostring)) else "∞" end),
+      dev_str: (if (.devices // 0) > 0 then ((([($dev[0][$un] // {})[] | select(.ok)] | length) | tostring) + "/" + (.devices | tostring)) else "∞" end),
+      report_url: (if (.report == true and (.report_token // "") != "") then ("/r/" + .report_token + "/") else "" end)
+    }]')
+  f2b_sum=$(f2b_stats_summary 7)
+  local f2b_tok rep_tok argo_host is_warp_on f2b_web
+  f2b_tok=$(st '.fail2ban.report_token // empty' 2>/dev/null || true)
+  rep_tok=$(st '.reports.token // empty' 2>/dev/null || true)
+  argo_host=$(st '.argo.host // empty' 2>/dev/null || true)
+  is_warp_on=$(st '.warp.enabled // false' 2>/dev/null || echo false)
+  [[ -f $F2B_WEB_JAIL ]] && f2b_web=true || f2b_web=false
+  data=$(jq -nc --argjson sys "$sys" --argjson users "$users_json" --argjson svcs "$svcs_json" --argjson f2b "$f2b_sum" \
+    --arg cert "$cert_days" --arg argo "$argo_host" --argjson warp "$is_warp_on" --argjson f2bw "$f2b_web" \
+    '{sys: $sys, users: $users, svcs: $svcs, f2b: $f2b, cert_days: $cert, argo: $argo, warp: $warp, f2b_web: $f2bw}')
+  kpi_html=$(jq -r '
+    [["Load / CPU", "\(.sys.load) (\(.sys.cores)c)", 0],
+     ["Память (RAM)", "\(.sys.mem_used_mb) / \(.sys.mem_tot_mb) МБ (\(.sys.mem_pct)%)", .sys.mem_pct],
+     ["Диск (/)", "\((.sys.disk_used_mb / 1024 * 10 | round) / 10) / \((.sys.disk_tot_mb / 1024 * 10 | round) / 10) ГБ (\(.sys.disk_pct)%)", .sys.disk_pct],
+     ["Онлайн", "\([.users[] | select(.online)] | length) / \([.users[] | select(.status == "active")] | length)", 0],
+     ["Сертификат", "\(.cert_days) дн.", 0]]
+    | map("<div class=\"kpi\"><b>\(.[1])</b><span>\(.[0])</span>" + (if .[2] > 0 then "<div class=\"bar\"><i style=\"width:\(.[2])%\"></i></div>" else "" end) + "</div>") | join("")
+  ' <<<"$data")
+  svcs_html=$(jq -r '
+    (.svcs | map("<span class=\"pill \(if .ok then "ok" else "bad" end)\">\(if .ok then "✔" else "✘" end) \(.name)</span>"))
+    + ["<span class=\"pill \(if .warp then "ok" else "" end)\">WARP: \(if .warp then "вкл" else "выкл" end)</span>",
+       "<span class=\"pill \(if .argo != "" then "ok" else "" end)\">Argo/CDN: \(if .argo != "" then .argo else "выкл" end)</span>",
+       "<span class=\"pill \(if .f2b_web then "ok" else "" end)\">Веб-защита 404/SNI: \(if .f2b_web then "вкл" else "выкл" end)</span>"]
+    | join("")
+  ' <<<"$data")
+  users_html=$(jq -r '
+    def esc: tostring | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;") | gsub("\""; "&quot;");
+    if (.users | length) == 0 then "<tr><td colspan=\"7\" class=\"empty\">Пользователей нет</td></tr>"
+    else (.users | map("<tr><td><b>\(.name | esc)</b>\(if .online then " <span class=\"badge ok\">онлайн</span>" else "" end)</td><td>\(.status | esc)</td><td>\(.used)</td><td>\(.expire_str | esc)</td><td>\(.ips_str | esc) / \(.dev_str | esc)</td><td>RU: \(.ru | esc)</td><td>\(if .report_url != "" then "<a class=\"lnk\" href=\"\(.report_url | esc)\">открыть</a>" else "—" end)</td></tr>") | join("")) end
+  ' <<<"$data")
+  f2b_html=$(jq -r --arg ftok "$f2b_tok" '
+    "Банов за 24ч / 7д / 30д / всего: <b>\(.f2b.bans_24h) / \(.f2b.bans_7d) / \(.f2b.bans_30d) / \(.f2b.bans_all)</b> · Ошибок за 7д: \(.f2b.failed)"
+    + (if $ftok != "" then " · <a class=\"lnk\" href=\"/r/\($ftok)/\">Открыть подробный отчёт Fail2ban →</a>" else "" end)
+  ' <<<"$data")
+  links_html=""
+  [[ -n $rep_tok ]] && links_html+="<a class=\"btn\" href=\"/r/$rep_tok/\">📈 Отчёты посещений</a>"
+  [[ -n $f2b_tok ]] && links_html+="<a class=\"btn\" href=\"/r/$f2b_tok/\">🛡 Отчёт Fail2ban</a>"
+  tok=$(dash_token)
+  dir="$REPORT_WEB/$tok"; mkdir -p "$dir"
+  out=$(<"$tpl")
+  out=${out//'{{VERSION}}'/"$AX_VERSION"}
+  out=${out//'{{DOMAIN}}'/"$(st .domain | html_esc)"}
+  out=${out//'{{MODE}}'/"$(mode)"}
+  out=${out//'{{UPTIME}}'/"$(jq -r .uptime <<<"$sys")"}
+  out=${out//'{{GENERATED}}'/"$(date '+%F %T')"}
+  out=${out//'{{LINKS}}'/"$links_html"}
+  out=${out//'{{S_KPI}}'/"$kpi_html"}
+  out=${out//'{{S_SVCS}}'/"$svcs_html"}
+  out=${out//'{{S_USERS}}'/"$users_html"}
+  out=${out//'{{S_F2B}}'/"$f2b_html"}
+  out=${out//'{{DATA}}'/"$data"}
+  write_generated_file "$dir/index.html" 644 printf '%s\n' "$out"
+}
+
+cmd_dashboard() {
+  need_state
+  local sub=${1:-url} had_tok
+  had_tok=$(st '.dashboard.token // empty' 2>/dev/null || true)
+  case $sub in
+    build) need_root; dash_build; [[ -z $had_tok ]] && render_nginx; ok "✅ Дашборд собран: $(dash_url)" ;;
+    url) need_root; dash_build; [[ -z $had_tok ]] && render_nginx; dash_url ;;
+    *) die "dashboard [build|url]" ;;
+  esac
+}
+
 cmd_status() {
   need_state
-  local d m s run="" cert_end days col
+  local d m s run="" cert_end days col sys load_s mem_u mem_t mem_p disk_p up_s onl_c
   d=$(st .domain); m=$(mode)
   section "🔐 autoXRAY $AX_VERSION"
   kv "🌐" "Домен" "${BOLD}${CYAN}$d${NC}  ${DIM}режим: $m${NC}"
   kv "🔑" "Fingerprint" "$(st .fingerprint)"
-  for s in xray nginx telemt tproxy-server; do
+  sys=$(sys_metrics_json)
+  read -r load_s mem_u mem_t mem_p disk_p up_s < <(jq -r '[.load, .mem_used_mb, .mem_tot_mb, .mem_pct, .disk_pct, .uptime] | @tsv' <<<"$sys")
+  kv "🖥" "Сервер" "Load $load_s · RAM ${mem_u}/${mem_t} МБ (${mem_p}%) · Диск ${disk_p}% · Up $up_s"
+  for s in xray nginx telemt tproxy-server autoxray-argo; do
     if systemctl is-active --quiet "$s" 2>/dev/null; then run+="$s $(tick true)  "
     elif systemctl list-unit-files "$s.service" 2>/dev/null | grep -q "$s"; then run+="$s $(tick false)  "; fi
   done
   kv "🔧 " "Службы" "$run"
-  kv "👥" "Пользователи" "$(jq '.users | length' "$STATE") ${DIM}(активных: $(active_names | wc -w))${NC}"
+  onl_c=$(xray_online_users | wc -l | tr -d ' ')
+  kv "👥" "Пользователи" "$(jq '.users | length' "$STATE") ${DIM}(активных: $(active_names | wc -w), онлайн: $onl_c)${NC}"
   if [[ $m == bridge ]]; then
     kv "🔀" "Узлы EU" "$(jq '.nodes | length' "$STATE")"
   else
     kv "🌍" "WARP" "$(tick "$(st '.warp.enabled // false')") $([[ $(st '.warp.enabled // false') == true ]] && echo "включён" || echo "выключен")  ${DIM}RU через WARP:${NC} $(tick "$(st '.warp.ru // false')")"
   fi
+  local ah; ah=$(st '.argo.host // empty' 2>/dev/null || true)
+  [[ -n $ah ]] && kv "☁️" "Argo / CDN" "$ah"
   if [[ -r /var/lib/xray/cert/fullchain.pem ]] && command -v openssl >/dev/null; then
     cert_end=$(openssl x509 -enddate -noout -in /var/lib/xray/cert/fullchain.pem | cut -d= -f2)
     days=$(days_left "$(date -d "$cert_end" +%s)"); col=$GRN; [[ $days -le 14 ]] && col=$YEL; [[ $days -le 3 ]] && col=$RED
@@ -5168,7 +5598,7 @@ cmd_migrate() {
 SNAP_DIR="${AX_SNAP_DIR:-/var/lib/autoxray/snapshots}"
 AX_BIN="${AX_BIN:-/usr/local/bin/autoxray}"
 UPDATE_CONFIRM_DIR="$AX_ETC/.update-confirm"
-RELEASE_FILES=(autoxray templates/sub.html templates/nginx.conf templates/report.html templates/fail2ban_report.html templates/gen_page.sh templates/server_rules.py
+RELEASE_FILES=(autoxray templates/sub.html templates/nginx.conf templates/report.html templates/fail2ban_report.html templates/dashboard.html templates/gen_page.sh templates/server_rules.py
                components/telegram/install.sh components/telegram/update.sh components/telegram/uninstall.sh components/telegram/artifacts.sh)
 
 # One maintenance lock shared by CLI/TUI/Telegram update and manual rollback.
@@ -5374,6 +5804,12 @@ cmd_self_update() { (
   [[ $tag == v* ]] || tag="v$tag"
   [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Версия вида vX.Y.Z"
   [[ ${tag#v} == "$AX_VERSION" ]] && { ok "Уже установлена версия $AX_VERSION."; return 0; }
+  local notes; notes=$(release_notes "$tag" --fetch | release_notes_short 2500 35 || true)
+  if [[ -n $notes ]]; then
+    section "📋 Что нового в $tag"
+    while IFS= read -r l; do echo -e "  ${DIM}$l${NC}"; done <<<"$notes"
+    echo
+  fi
   raw="${AX_RAW_BASE:-https://raw.githubusercontent.com/$AX_REPO}/$tag"
   tmp=$(mktemp -d) || die 'Не удалось создать временный каталог обновления.'
   trap 'rm -rf -- "$tmp"' EXIT
@@ -5683,6 +6119,120 @@ cmd_hop() {
   esac
 }
 
+ARGO_UNIT=/etc/systemd/system/autoxray-argo.service
+ARGO_TOKEN_FILE="$AX_ETC/argo.token"
+
+argo_install_bin() {
+  command -v cloudflared >/dev/null 2>&1 && return 0
+  local arch url tmp
+  case $(uname -m) in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) die "Архитектура $(uname -m) не поддерживается для автоматической установки cloudflared." ;;
+  esac
+  url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$arch"
+  tmp=$(mktemp) || return 1
+  echo -e "${YEL}Скачиваем cloudflared ($arch)...${NC}"
+  if ! "$CURL" -fsSL --max-time 60 "$url" -o "$tmp"; then rm -f "$tmp"; die "Не удалось скачать cloudflared."; fi
+  chmod 755 "$tmp"
+  "$tmp" --version >/dev/null 2>&1 || { rm -f "$tmp"; die "Скачанный cloudflared не запускается."; }
+  mv -f "$tmp" /usr/local/bin/cloudflared
+}
+
+argo_write_unit() { # quick|token
+  local exec_cmd
+  if [[ $1 == quick ]]; then
+    exec_cmd="/usr/local/bin/cloudflared tunnel --no-autoupdate --url http://127.0.0.1:3333"
+  else
+    exec_cmd="/usr/local/bin/cloudflared tunnel --no-autoupdate run --token-file $ARGO_TOKEN_FILE"
+  fi
+  cat >"$ARGO_UNIT" <<EOF
+[Unit]
+Description=autoXRAY Cloudflare Argo Tunnel
+After=network-online.target xray.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=$exec_cmd
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  svc daemon-reload
+}
+
+argo_stop() {
+  svc disable --now autoxray-argo 2>/dev/null || true
+  rm -f "$ARGO_UNIT" "$ARGO_TOKEN_FILE"
+  svc daemon-reload
+}
+
+cmd_argo() {
+  need_state
+  local sub=${1:-status}; shift || true
+  case $sub in
+    status)
+      local m h
+      m=$(st '.argo.mode // "off"'); h=$(st '.argo.host // empty')
+      section "☁️ Cloudflare CDN / Argo Tunnel"
+      kv "🔌" "Режим" "$m"
+      kv "🌐" "Домен" "${h:-—}"
+      if [[ -f $ARGO_UNIT ]]; then
+        kv "⚙️" "Служба" "$(systemctl is-active --quiet autoxray-argo 2>/dev/null && echo "${GRN}активна${NC}" || echo "${RED}остановлена${NC}")"
+      fi ;;
+    host)
+      need_root
+      local h=${1:-}
+      [[ -n $h ]] || die "argo host <домен|off>"
+      if [[ $h == off ]]; then
+        st_edit 'del(.argo)'; render_subs; ok "✅ Cloudflare CDN профиль отключён."
+      else
+        h=$(tr '[:upper:]' '[:lower:]' <<<"$h" | tr -cd 'a-z0-9.-')
+        [[ $h =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]] || die "Некорректный домен: $h"
+        argo_stop
+        st_edit --arg h "$h" '.argo = {mode: "host", host: $h}'
+        render_subs; ok "✅ Cloudflare CDN профиль добавлен в подписки: $h"
+      fi ;;
+    quick)
+      need_root
+      case ${1:-on} in
+        on)
+          argo_install_bin
+          argo_write_unit quick
+          svc enable --now autoxray-argo
+          local host="" i
+          for i in {1..20}; do
+            host=$(journalctl -u autoxray-argo -n 50 --no-pager 2>/dev/null | grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' | tail -n1 | sed 's|https://||')
+            [[ -n $host ]] && break
+            sleep 1
+          done
+          [[ -n $host ]] || die "Не удалось получить адрес trycloudflare.com. Проверьте journalctl -u autoxray-argo."
+          st_edit --arg h "$host" '.argo = {mode: "quick", host: $h}'
+          render_subs; ok "✅ Quick Tunnel запущен: $host (добавлен в подписки)" ;;
+        off) argo_stop; st_edit 'del(.argo)'; render_subs; ok "✅ Argo Tunnel отключён." ;;
+        *) die "argo quick on|off" ;;
+      esac ;;
+    token)
+      need_root
+      local tok=${1:-} dom=${2:-}
+      [[ -n $tok && -n $dom ]] || die "argo token <TOKEN> <домен>"
+      dom=$(tr '[:upper:]' '[:lower:]' <<<"$dom" | tr -cd 'a-z0-9.-')
+      [[ $dom =~ ^[a-z0-9.-]+\.[a-z]{2,}$ ]] || die "Некорректный домен: $dom"
+      argo_install_bin
+      ( umask 077; printf '%s\n' "$tok" >"$ARGO_TOKEN_FILE" )
+      argo_write_unit token
+      svc enable --now autoxray-argo
+      st_edit --arg h "$dom" '.argo = {mode: "token", host: $h}'
+      render_subs; ok "✅ Argo Tunnel запущен для $dom (добавлен в подписки)" ;;
+    off)
+      need_root; argo_stop; st_edit 'del(.argo)'; render_subs; ok "✅ Argo Tunnel и CDN-профиль отключены." ;;
+    *) die "argo: status | host <домен|off> | quick on|off | token <TOKEN> <домен> | off" ;;
+  esac
+}
+
 cmd_firewall() {
   need_root
   local dry=0 ssh_port
@@ -5793,7 +6343,7 @@ bot_notify() {
   return 0
 }
 
-BOT_MAIN_KB='{"inline_keyboard":[[{"text":"📊 Статус","callback_data":"status"},{"text":"👥 Пользователи","callback_data":"list"}],[{"text":"🩺 Диагностика","callback_data":"doctor"},{"text":"🌍 WARP","callback_data":"warp"}],[{"text":"🛡 Fail2ban SSH","callback_data":"f2b:p:0"}],[{"text":"📜 Правила Xray","callback_data":"rules"}]]}'
+BOT_MAIN_KB='{"inline_keyboard":[[{"text":"📊 Статус","callback_data":"status"},{"text":"🖥 Дашборд","callback_data":"dash"}],[{"text":"👥 Пользователи","callback_data":"list"},{"text":"🩺 Диагностика","callback_data":"doctor"}],[{"text":"🌍 WARP","callback_data":"warp"},{"text":"🛡 Fail2ban","callback_data":"f2b:p:0"}],[{"text":"📜 Правила Xray","callback_data":"rules"}]]}'
 
 # Встроенные в Fail2ban команды работают только с jail sshd.
 bot_f2b_admin() { [[ $1 =~ ^[1-9][0-9]{0,19}$ ]] && bot_enabled && bot_is_admin "$1"; }
@@ -5851,10 +6401,11 @@ bot_f2b_report() { # chat page [message_id]
     msg+=$'\n'"За 24ч / 7д / 30д: $b24 / $b7 / $b30"
   fi
   if [[ -f $F2B_WEB_JAIL ]]; then
-    local w404=0 wsni=0
+    local w404=0 wsni=0 wscan=0
     w404=$(f2b_client get autoxray-404 banip 2>/dev/null | wc -w || echo 0)
     wsni=$(f2b_client get autoxray-sni banip 2>/dev/null | wc -w || echo 0)
-    msg+=$'\n'"Веб-баны (404 / SNI): $w404 / $wsni"
+    wscan=$(f2b_client get autoxray-scanner banip 2>/dev/null | wc -w || echo 0)
+    msg+=$'\n'"Веб-баны (404 / SNI / SCAN): $w404 / $wsni / $wscan"
   fi
   if (( ${#ips[@]} == 0 )); then
     msg+=$'\n\nНет заблокированных отдельных IP.'
@@ -6147,6 +6698,7 @@ bot_f2b_finish() { # chat nonce do|cancel
   if [[ -f $F2B_WEB_JAIL ]]; then
     f2b_client set autoxray-404 unbanip "$ip" >/dev/null 2>&1 || true
     f2b_client set autoxray-sni unbanip "$ip" >/dev/null 2>&1 || true
+    f2b_client set autoxray-scanner unbanip "$ip" >/dev/null 2>&1 || true
   fi
   if ! banned=$(f2b_is_banned "$ip" 2>/dev/null); then
     result=unverified; message="⚠️ Состояние <code>$ip</code> после команды не удалось проверить."
@@ -6268,7 +6820,13 @@ bot_update_prompt() { # chat version
     tg_send "$chat" '⚠️ Не удалось подготовить подтверждение обновления.'
     return 1
   fi
-  message=$(printf '⬆️ <b>Обновление autoXRAY</b>\n\nТекущая: <b>%s</b>\nНовая: <b>%s</b>\n\nСистема создаст снимок, проверит SHA256 и выполнит selfcheck. При ошибке установки предусмотрен откат. Проверьте совместимость сторонних модулей.\n\nПодтвердить обновление?' "$AX_VERSION" "$latest")
+  local notes=""
+  notes=$(release_notes "$latest" | release_notes_short 1400 22 || true)
+  if [[ -n $notes ]]; then
+    message=$(printf '⬆️ <b>Обновление autoXRAY</b>\n\nТекущая: <b>%s</b>\nНовая: <b>%s</b>\n\n<b>Что нового в %s:</b>\n%s\n<a href="https://github.com/%s/releases/tag/v%s">Полный список изменений</a>\n\nСистема создаст снимок, проверит SHA256 и выполнит selfcheck. При ошибке установки предусмотрен откат. Проверьте совместимость сторонних модулей.\n\nПодтвердить обновление?' "$AX_VERSION" "$latest" "$latest" "$(html_esc <<<"$notes")" "$AX_REPO" "$latest")
+  else
+    message=$(printf '⬆️ <b>Обновление autoXRAY</b>\n\nТекущая: <b>%s</b>\nНовая: <b>%s</b>\n\nСистема создаст снимок, проверит SHA256 и выполнит selfcheck. При ошибке установки предусмотрен откат. Проверьте совместимость сторонних модулей.\n\nПодтвердить обновление?' "$AX_VERSION" "$latest")
+  fi
   tg_send "$chat" "$message" "$(bot_confirm_kb "upd:do:$nonce" "upd:cancel:$nonce")"
 }
 
@@ -6391,11 +6949,23 @@ cmd_rules() {
   esac
 }
 
+bot_send_dash() {
+  local chat=$1 had_tok tok file
+  bot_f2b_admin "$chat" || return 0
+  had_tok=$(st '.dashboard.token // empty' 2>/dev/null || true)
+  dash_build || { tg_send "$chat" "⚠️ Не удалось собрать дашборд."; return 1; }
+  [[ -z $had_tok ]] && render_nginx >/dev/null 2>&1 || true
+  tok=$(dash_token)
+  file="$REPORT_WEB/$tok/index.html"
+  [[ -s $file ]] && tg_document "$chat" "$file" "🖥 Дашборд: $(dash_url)" "dashboard-$(st .domain)-$(date +%F).html"
+}
+
 bot_help() {
   echo "<b>autoXRAY $AX_VERSION: управление сервером</b>"
   cat <<'EOF'
 
 /status — состояние
+/dashboard — единый HTML-дашборд администратора
 /update — проверить обновление и запросить подтверждение
 /users — пользователи (кнопки)
 /user <code>имя</code> — карточка
@@ -6405,13 +6975,14 @@ bot_help() {
 /days <code>имя дней</code> — срок (0 бессрочно)
 /ips <code>имя N</code> — лимит одновременных IP-адресов (0 без лимита)
 /ru <code>имя direct|server</code> — российские сайты
+/torrent <code>имя off|direct|warp</code>, /ads <code>имя on|off</code>, /userwarp <code>имя auto|all</code> — правила пользователя
 /report <code>имя</code> — прислать отчёт о посещениях (файл и ссылка)
 /report <code>имя on|off</code> — включить или выключить отчёт
 /trust <code>имя IP|сеть</code>, /untrust <code>имя IP|all</code> — доверенные адреса (не считаются в лимите IP)
 /backup — зашифрованная копия настроек файлом
 /invite <code>имя</code> — ссылка-приглашение: клиент сам привяжет Telegram и увидит трафик и ссылки, /unlink <code>имя</code> — отвязать
 /note <code>имя текст</code>, /tags <code>имя метка1,метка2</code>, /find <code>текст</code> — заметки, метки и поиск
-/hide, /show <code>имя xhttp|vision|hy2</code> — скрыть протокол в подписке пользователя
+/hide, /show <code>имя xhttp|vision|hy2|argo</code> — скрыть профиль в подписке пользователя
 /devices <code>имя [лимит]</code> — устройства пользователя (по HWID), удаление, лимит
 /broadcast <code>текст</code> — сообщение всем клиентам с привязанным Telegram
 /enable, /disable <code>имя</code>
@@ -6447,6 +7018,9 @@ bot_user_card() {
   # заметка, метки, скрытые протоколы и привязка Telegram
   jq -r --arg n "$name" '.users[] | select(.name == $n) | [
       (if (.tg // null) != null then "✈️ Telegram привязан" else "✈️ Telegram не привязан" end),
+      (if (.torrent // "off") != "off" then "🧲 Торренты: " + .torrent else empty end),
+      (if .ads == false then "🚫 Реклама: не блокируется" else empty end),
+      (if .all_warp == true then "🌍 Весь трафик через WARP" else empty end),
       (if ((.tags // []) | length) > 0 then "🏷 " + ((.tags // []) | map("#" + .) | join(" ")) else empty end),
       (if ((.hide // []) | length) > 0 then "🙈 скрыто: " + ((.hide // []) | join(", ")) else empty end),
       (if (.note // "") != "" then "📝 " + .note else empty end)] | "\n" + join("\n")' "$STATE" | html_esc
@@ -6684,6 +7258,7 @@ bot_callback() { # chat message_id callback_id data
     list) bot_show_list "$chat" "$mid" ;;
     new) tg_send "$chat" "Создайте пользователя: <code>/add имя [ГБ] [дней]</code>" ;;
     status) bot_do cmd_status; tg_send "$chat" "$(printf '%s' "$BOT_OUT" | tg_pre)" "$(bot_status_kb)" ;;
+    dash) bot_send_dash "$chat" ;;
     upd)
       case $b in
         ask) bot_update_prompt "$chat" "$c" ;;
@@ -6730,6 +7305,7 @@ bot_command() { # chat текст
   case $cmd in
     /start|/help) tg_send "$chat" "$(bot_help)" "$BOT_MAIN_KB" ;;
     /status) bot_do cmd_status; tg_send "$chat" "$(printf '%s' "$BOT_OUT" | tg_pre)" "$(bot_status_kb)" ;;
+    /dashboard) bot_send_dash "$chat" ;;
     /fail2ban) bot_f2b_report "$chat" 0 ;;
     /f2b) bot_f2b_cmd "$chat" "${a[@]}" ;;
     /ban) if (( ${#a[@]} == 1 )); then bot_f2b_confirm_ban "$chat" "$name"
@@ -6760,6 +7336,12 @@ bot_command() { # chat текст
       bot_do locked cmd_user_set "$name" --ips "${a[1]}"; tg_send "$chat" "$(bot_report_text)" ;;
     /ru) need_name || return 0; [[ ${a[1]:-} =~ ^(direct|server)$ ]] || { tg_send "$chat" "Пример: <code>/ru $name server</code>"; return 0; }
       bot_do locked cmd_user_set "$name" --ru "${a[1]}"; tg_send "$chat" "$(bot_report_text)" ;;
+    /torrent) need_name || return 0; [[ ${a[1]:-} =~ ^(off|direct|warp)$ ]] || { tg_send "$chat" "Пример: <code>/torrent $name warp</code> (off, direct или warp)"; return 0; }
+      bot_do locked cmd_user_set "$name" --torrent "${a[1]}"; tg_send "$chat" "$(bot_report_text)" ;;
+    /ads) need_name || return 0; [[ ${a[1]:-} =~ ^(on|off)$ ]] || { tg_send "$chat" "Пример: <code>/ads $name off</code>"; return 0; }
+      bot_do locked cmd_user_set "$name" --ads "${a[1]}"; tg_send "$chat" "$(bot_report_text)" ;;
+    /userwarp) need_name || return 0; [[ ${a[1]:-} =~ ^(auto|all)$ ]] || { tg_send "$chat" "Пример: <code>/userwarp $name all</code> (auto или all)"; return 0; }
+      bot_do locked cmd_user_set "$name" --warp "${a[1]}"; tg_send "$chat" "$(bot_report_text)" ;;
     /report) need_name || return 0
       if [[ -z ${a[1]:-} ]]; then bot_send_report "$chat" "$name"
       elif [[ ${a[1]} =~ ^(on|off)$ ]]; then bot_do locked cmd_user_set "$name" --report "${a[1]}"; tg_send "$chat" "$(bot_report_text)"
@@ -6774,9 +7356,9 @@ bot_command() { # chat текст
     /unlink) need_name || return 0; bot_do locked cmd_user_unlink "$name"; tg_send "$chat" "$(bot_report_text)" ;;
     /note) need_name || return 0; bot_do locked cmd_user_set "$name" --note "${rest#"$name"}"; tg_send "$chat" "$(bot_report_text)" ;;
     /tags) need_name || return 0; bot_do locked cmd_user_set "$name" --tags "${a[1]:-}"; tg_send "$chat" "$(bot_report_text)" ;;
-    /hide) need_name || return 0; [[ ${a[1]:-} =~ ^(xhttp|vision|hy2)$ ]] || { tg_send "$chat" "Пример: <code>/hide $name hy2</code> (xhttp, vision или hy2)"; return 0; }
+    /hide) need_name || return 0; [[ ${a[1]:-} =~ ^(xhttp|vision|hy2|argo)$ ]] || { tg_send "$chat" "Пример: <code>/hide $name argo</code> (xhttp, vision, hy2 или argo)"; return 0; }
       bot_do locked cmd_user_set "$name" --hide "${a[1]}"; tg_send "$chat" "$(bot_report_text)" ;;
-    /show) need_name || return 0; [[ ${a[1]:-} =~ ^(xhttp|vision|hy2|all)$ ]] || { tg_send "$chat" "Пример: <code>/show $name hy2</code> или <code>all</code>"; return 0; }
+    /show) need_name || return 0; [[ ${a[1]:-} =~ ^(xhttp|vision|hy2|argo|all)$ ]] || { tg_send "$chat" "Пример: <code>/show $name argo</code> или <code>all</code>"; return 0; }
       bot_do locked cmd_user_set "$name" --show "${a[1]}"; tg_send "$chat" "$(bot_report_text)" ;;
     /devices) need_name || return 0
       if [[ -n ${a[1]:-} ]]; then
@@ -7195,7 +7777,8 @@ user_menu_actions() { # имя
   while true; do
     clear; cmd_user_list; echo
     choose "Пользователь «$name»" "🔗 Ссылки и ключи" "📷 QR подписки" "📝 Лимит трафика и срок" "🌐 Лимит IP-адресов" "📱 Устройства и их лимит" \
-      "🇷🇺 Российские сайты: куда идут" "📈 Отчёт о посещениях: вкл / выкл" "📝 Заметка и метки" "✉️  Пригласить в Telegram" "🙈 Скрыть или вернуть протокол" "🔌 Отключить / включить" "🔁 Новые ключи и ссылка" "❌ Удалить" "🔙 Назад" || return 0
+      "🇷🇺 Российские сайты: куда идут" "🧲 Торренты (off/direct/warp)" "🚫 Блокировка рекламы (on/off)" "🌍 Весь трафик через WARP (auto/all)" \
+      "📈 Отчёт о посещениях: вкл / выкл" "📝 Заметка и метки" "✉️  Пригласить в Telegram" "🙈 Скрыть или вернуть протокол" "🔌 Отключить / включить" "🔁 Новые ключи и ссылка" "❌ Удалить" "🔙 Назад" || return 0
     act=$CHOICE
     case $act in
       0) show_user "$name"; pause ;;
@@ -7223,26 +7806,35 @@ user_menu_actions() { # имя
            case $CHOICE in 0) (locked cmd_user_set "$name" --ru direct) ;; 1) (locked cmd_user_set "$name" --ru server) ;; esac
            echo -e " ${DIM}Подписку в приложении клиента нужно обновить.${NC}"
          fi; pause ;;
-      6) if [[ $(jq -r --arg n "$name" '.users[] | select(.name == $n) | (.report // false)' "$STATE") == true ]]; then
+      6) if choose "Торренты для «$name»" "🚫 Запретить (off)" "🏠 Напрямую с сервера (direct)" "🌍 Через WARP (warp)" "🔙 Отмена"; then
+           case $CHOICE in 0) (locked cmd_user_set "$name" --torrent off) ;; 1) (locked cmd_user_set "$name" --torrent direct) ;; 2) (locked cmd_user_set "$name" --torrent warp) ;; esac
+         fi; pause ;;
+      7) if choose "Реклама для «$name»" "🛡 Блокировать (on)" "⚪ Не блокировать (off)" "🔙 Отмена"; then
+           case $CHOICE in 0) (locked cmd_user_set "$name" --ads on) ;; 1) (locked cmd_user_set "$name" --ads off) ;; esac
+         fi; pause ;;
+      8) if choose "WARP для «$name»" "🧭 Только списки WARP (auto)" "🌍 Весь трафик через WARP (all)" "🔙 Отмена"; then
+           case $CHOICE in 0) (locked cmd_user_set "$name" --warp auto) ;; 1) (locked cmd_user_set "$name" --warp all) ;; esac
+         fi; pause ;;
+      9) if [[ $(jq -r --arg n "$name" '.users[] | select(.name == $n) | (.report // false)' "$STATE") == true ]]; then
            confirm "Выключить отчёт о посещениях «$name» и удалить страницу" && (locked cmd_user_set "$name" --report off)
          else
            echo -e " ${DIM}Будут записываться сайты и IP-адреса, на которые заходит пользователь. Предупредите его об этом.${NC}"
            confirm "Включить отчёт о посещениях «$name»" && (locked cmd_user_set "$name" --report on)
          fi; pause ;;
-      7) lim=$(ask "Заметка (Enter: оставить как есть)"); days=$(ask "Метки через запятую (Enter: оставить как есть)")
+      10) lim=$(ask "Заметка (Enter: оставить как есть)"); days=$(ask "Метки через запятую (Enter: оставить как есть)")
          [[ -n $lim ]] && (locked cmd_user_set "$name" --note "$lim"); [[ -n $days ]] && (locked cmd_user_set "$name" --tags "$days"); pause ;;
-      8) (locked cmd_user_invite "$name"); pause ;;
-      9) if choose "Протокол" "⚡ XHTTP" "🔐 Vision (RAW)" "🚀 Hysteria2" "🔙 Отмена" && [[ $CHOICE -lt 3 ]]; then
-           local proto=(xhttp vision hy2); local pr=${proto[$CHOICE]}
+      11) (locked cmd_user_invite "$name"); pause ;;
+      12) if choose "Протокол" "⚡ XHTTP" "🔐 Vision (RAW)" "🚀 Hysteria2" "☁️ Cloudflare CDN (Argo)" "🔙 Отмена" && [[ $CHOICE -lt 4 ]]; then
+           local proto=(xhttp vision hy2 argo); local pr=${proto[$CHOICE]}
            if choose "Что сделать с $pr" "🙈 Скрыть из подписок" "👁 Вернуть" "🔙 Отмена"; then
              case $CHOICE in 0) (locked cmd_user_set "$name" --hide "$pr") ;; 1) (locked cmd_user_set "$name" --show "$pr") ;; esac
            fi
          fi; pause ;;
-      10) if [[ $(jq -r --arg n "$name" '.users[] | select(.name == $n) | .enabled' "$STATE") == true ]]
+      13) if [[ $(jq -r --arg n "$name" '.users[] | select(.name == $n) | .enabled' "$STATE") == true ]]
          then (locked cmd_user_set "$name" --disable); else (locked cmd_user_set "$name" --enable); fi; pause ;;
-      11) confirm "Выпустить новые ключи? Старая ссылка перестанет работать" && (locked cmd_user_rotate "$name"); pause ;;
-      12) if confirm "Удалить «$name» без возможности восстановления"; then (locked cmd_user_del "$name"); pause; return 0; fi ;;
-      13) return 0 ;;
+      14) confirm "Выпустить новые ключи? Старая ссылка перестанет работать" && (locked cmd_user_rotate "$name"); pause ;;
+      15) if confirm "Удалить «$name» без возможности восстановления"; then (locked cmd_user_del "$name"); pause; return 0; fi ;;
+      16) return 0 ;;
     esac
   done
 }
@@ -7318,6 +7910,13 @@ menu_update() {
     latest=$(latest_ax)
     kv "🔐" "autoxray" "${BOLD}$AX_VERSION${NC} $(ver_gt "$latest" "$AX_VERSION" && echo -e "${GRN}→ доступна $latest${NC}" || echo -e "${DIM}последняя версия${NC}")"
     kv "⚙️ " "Xray" "${BOLD}$(xray_version)${NC} ${DIM}(проверено с релизом: $XRAY_TESTED)${NC}"
+    if ver_gt "$latest" "$AX_VERSION"; then
+      local notes; notes=$(release_notes "$latest" | release_notes_short 2000 25 || true)
+      if [[ -n $notes ]]; then
+        echo -e "\n ${BOLD}Что нового в $latest:${NC}"
+        while IFS= read -r l; do echo -e "  ${DIM}$l${NC}"; done <<<"$notes"
+      fi
+    fi
     echo
     choose "Что обновить" "📦 autoxray (скрипты и шаблоны)" "⚙️  Ядро Xray: версии и обновление" "🗺 Гео-данные (geoip, geosite)" "🕘 Откат к предыдущей версии" "🔙 Назад" || return 0
     case $CHOICE in
@@ -7379,24 +7978,116 @@ menu_maint() {
   done
 }
 
+menu_fail2ban() {
+  local v
+  while true; do
+    clear
+    if command -v fail2ban-client >/dev/null 2>&1; then (cmd_fail2ban status); else section "🛡 Fail2ban"; warn "Fail2ban не установлен."; fi
+    echo
+    choose "Fail2ban" "📊 Статистика (7 дней)" "📎 Собрать HTML-отчёт и ссылку" "🌐 Веб-защита 404/SNI: вкл/выкл" \
+      "🔔 Уведомления: вкл/выкл/интервал" "✅ Белый список (ignoreip)" "🔒 Заблокировать IP" "🔓 Разблокировать IP / всех" \
+      "⚙️  Установить / сверить порты SSH" "🔙 Назад" || return 0
+    case $CHOICE in
+      0) (cmd_fail2ban stats 7d); pause ;;
+      1) (cmd_fail2ban report build); pause ;;
+      2) if [[ -f $F2B_WEB_JAIL ]]; then (cmd_fail2ban web off); else (cmd_fail2ban web on); fi; pause ;;
+      3) if choose "Уведомления Fail2ban" "🔔 Включить" "🔕 Выключить" "⏱ Задать интервал (мин)" "🔙 Отмена"; then
+           case $CHOICE in
+             0) (cmd_fail2ban notify on) ;;
+             1) (cmd_fail2ban notify off) ;;
+             2) v=$(ask "Интервал, минут (0 — сразу, 60 — раз в час)"); [[ -n $v ]] && (cmd_fail2ban notify interval "$v") ;;
+           esac
+         fi; pause ;;
+      4) (cmd_fail2ban ignore list)
+         if choose "Белый список" "➕ Добавить IP/CIDR" "➖ Удалить IP/CIDR" "🔙 Назад"; then
+           case $CHOICE in
+             0) v=$(ask "IP или подсеть (например 203.0.113.0/24)"); [[ -n $v ]] && (cmd_fail2ban ignore add "$v") ;;
+             1) v=$(ask "IP или подсеть для удаления"); [[ -n $v ]] && (cmd_fail2ban ignore del "$v") ;;
+           esac
+         fi; pause ;;
+      5) v=$(ask "IP для бана"); [[ -n $v ]] && (cmd_fail2ban ban "$v"); pause ;;
+      6) v=$(ask "IP для разбана (или --all для всех)"); [[ -n $v ]] && (cmd_fail2ban unban "$v"); pause ;;
+      7) (cmd_setup_fail2ban); pause ;;
+      8) return 0 ;;
+    esac
+  done
+}
+
+menu_rules() {
+  local v
+  while true; do
+    clear; cmd_rules status; echo
+    choose "Правила Xray (direct)" "🔄 Переключить ipcheck" "🔄 Переключить ads" "🔄 Переключить spyware" \
+      "🔄 Переключить bittorrent" "➕ Разрешить домен (allow)" "🚫 Заблокировать домен (block)" "➖ Удалить домен (del)" "🔙 Назад" || return 0
+    case $CHOICE in
+      0|1|2|3)
+        local keys=(ipcheck ads spyware bittorrent)
+        local k=${keys[$CHOICE]} cur
+        cur=$(jq -r --arg k "$k" 'if .server_policy.filters[$k] == null then true else .server_policy.filters[$k] end' "$STATE")
+        if [[ $cur == true ]]; then (cmd_rules set "$k" off); else (cmd_rules set "$k" on); fi; pause ;;
+      4) v=$(ask "Домен для разрешения"); [[ -n $v ]] && (cmd_rules allow "$v"); pause ;;
+      5) v=$(ask "Домен для блокировки"); [[ -n $v ]] && (cmd_rules block "$v"); pause ;;
+      6) v=$(ask "Домен для удаления"); [[ -n $v ]] && (cmd_rules del "$v"); pause ;;
+      7) return 0 ;;
+    esac
+  done
+}
+
+menu_reports() {
+  local v
+  while true; do
+    clear; cmd_report list; echo
+    choose "Дашборд и отчёты" "🖥 Собрать единый HTML-дашборд и ссылку" "📈 Собрать все отчёты посещений" \
+      "🔇 Фильтрация шума (DNS/DoH/NTP): вкл/выкл" "➕ Добавить исключение шума" "➖ Удалить исключение шума" "🔙 Назад" || return 0
+    case $CHOICE in
+      0) (cmd_dashboard build); pause ;;
+      1) (cmd_report build); pause ;;
+      2) if [[ $(report_noise_enabled) == 1 ]]; then (cmd_report noise off); else (cmd_report noise on); fi; pause ;;
+      3) v=$(ask "Домен или IP для скрытия в отчётах"); [[ -n $v ]] && (cmd_report exclude add "$v"); pause ;;
+      4) v=$(ask "Домен или IP для удаления из исключений"); [[ -n $v ]] && (cmd_report exclude del "$v"); pause ;;
+      5) return 0 ;;
+    esac
+  done
+}
+
+menu_argo() {
+  local t d
+  while true; do
+    clear; cmd_argo status; echo
+    choose "Cloudflare CDN / Argo Tunnel" "⚡ Quick Tunnel (бесплатно без домена)" "🔑 Постоянный туннель по токену" \
+      "🌐 Свой домен за Cloudflare CDN" "🔴 Выключить Argo / CDN" "🔙 Назад" || return 0
+    case $CHOICE in
+      0) (cmd_argo quick on); pause ;;
+      1) t=$(ask "Токен Cloudflare Tunnel"); d=$(ask "Домен туннеля (например cdn.example.com)"); [[ -n $t && -n $d ]] && (cmd_argo token "$t" "$d"); pause ;;
+      2) d=$(ask "Поддомен за Cloudflare (например cdn.example.com)"); [[ -n $d ]] && (cmd_argo host "$d"); pause ;;
+      3) (cmd_argo off); pause ;;
+      4) return 0 ;;
+    esac
+  done
+}
+
 menu() {
   need_state
   while true; do
     clear
     cmd_status
     echo
-    choose "Главное меню" "👥 Пользователи" "📊 Статистика" "🌍 WARP" "🩺 Диагностика" "🤖 Telegram-бот" "📦 Обновления" \
-      "🧰 Обслуживание" "🔥 Файрвол" "🚪 Выход" || exit 0
+    choose "Главное меню" "👥 Пользователи" "📊 Статистика" "🖥 Дашборд и отчёты" "🛡 Fail2ban" "📜 Правила Xray" \
+      "🌍 WARP" "☁️ Cloudflare Argo / CDN" "🩺 Диагностика" "🤖 Telegram-бот" "📦 Обновления" "🧰 Обслуживание" "🔥 Файрвол" "🚪 Выход" || exit 0
     case $CHOICE in
       0) menu_users ;;
       1) cmd_stats; pause ;;
-      2) if [[ $(mode) == direct ]]; then menu_warp; else warn "WARP недоступен в режиме моста."; pause; fi ;;
-      3) (cmd_doctor); pause ;;
-      4) menu_bot ;;
-      5) menu_update ;;
-      6) menu_maint ;;
-      7) (cmd_firewall); pause ;;
-      8) exit 0 ;;
+      2) menu_reports ;;
+      3) menu_fail2ban ;;
+      4) if [[ $(mode) == direct ]]; then menu_rules; else warn "Правила Xray доступны только в режиме direct."; pause; fi ;;
+      5) if [[ $(mode) == direct ]]; then menu_warp; else warn "WARP недоступен в режиме моста."; pause; fi ;;
+      6) menu_argo ;;
+      7) (cmd_doctor); pause ;;
+      8) menu_bot ;;
+      9) menu_update ;;
+      10) menu_maint ;;
+      11) (cmd_firewall); pause ;;
+      12) exit 0 ;;
     esac
   done
 }
@@ -7407,12 +8098,13 @@ usage() {
   echo -e "${H}Общее${N}"
   echo -e "  ${C}autoxray${N}                       меню"
   echo -e "  ${C}autoxray status${N}                состояние служб, сертификата, WARP"
+  echo -e "  ${C}autoxray dashboard${N} ${D}[build|url]${N}   🖥 единый HTML-дашборд администратора"
   echo -e "  ${C}autoxray doctor${N}                🩺 диагностика сервера"
   echo -e "  ${C}autoxray stats${N}                 📊 трафик по пользователям"
   echo -e "${H}Пользователи${N}"
   echo -e "  ${C}autoxray user list${N} ${D}[--plain]${N}"
   echo -e "  ${C}autoxray user add${N} <имя> ${D}[--limit ГБ] [--days N] [--ips N] [--ru direct|server] [--reset monthly|weekly]${N}"
-  echo -e "  ${C}autoxray user set${N} <имя> ${D}[--limit ГБ] [--days N] [--ips N] [--ru direct|server] [--reset monthly|weekly|never] [--devices N] [--hide hy2|xhttp|vision] [--show протокол|all] [--note текст] [--tags a,b] [--enable|--disable] [--reset-traffic]${N}"
+  echo -e "  ${C}autoxray user set${N} <имя> ${D}[--limit ГБ] [--days N] [--ips N] [--ru direct|server] [--torrent off|direct|warp] [--ads on|off] [--warp auto|all] [--reset monthly|weekly|never] [--devices N] [--hide hy2|xhttp|vision|argo] [--show протокол|all] [--note текст] [--tags a,b] [--enable|--disable] [--reset-traffic]${N}"
   echo -e "  ${C}autoxray ips${N} ${D}[имя]${N}  ${C}unban${N} <имя|--all>   ${D}лимит одновременных IP и блокировки${N}"
   echo -e "  ${C}autoxray user devices${N} <имя> ${D}[del №|all]${N}   ${D}устройства по HWID (лимит: user set --devices N)${N}"
   echo -e "  ${C}autoxray user set${N} <имя> ${D}--trust 1.2.3.4|1.2.3.0/24  --untrust IP|all${N}   ${D}доверенные адреса: не считаются в лимите IP${N}"
@@ -7446,6 +8138,7 @@ usage() {
   echo -e "  ${C}autoxray setup-fail2ban${N}        ${D}включить Fail2ban для SSH или сверить его порты${N}"
   echo -e "  ${C}autoxray fail2ban${N} status|stats|report|web|ban|unban|ignore|notify   ${D}статистика, отчёт и защита SSH/404/SNI${N}"
   echo -e "  ${C}autoxray hop${N} on [20000-30000]|off|status   ${D}Hysteria2 меняет UDP-порты (port hopping)${N}"
+  echo -e "  ${C}autoxray argo${N} status|host <домен>|quick on|token <T> <домен>|off   ${D}резервный Cloudflare CDN / Argo${N}"
   echo -e "${H}Обслуживание${N}"
   echo -e "  ${C}autoxray backup${N} [файл]  ${C}restore${N} [--check|--yes] <файл>  ${C}render${N}  ${D}пересобрать конфиги${N}"
   echo -e "  ${C}autoxray self-update${N} [vX.Y.Z]  ${C}rollback${N} ${D}[list|N]${N}  ${C}geo-update${N}   ${D}обновление со снимком и откатом при сбое${N}"
@@ -7460,6 +8153,7 @@ main() {
   case $cmd in
     menu)         menu ;;
     status)       cmd_status ;;
+    dashboard)    cmd_dashboard "$@" ;;
     user|users)   cmd_users "$@" ;;
     stats)        cmd_stats ;;
     collect)      need_root; locked cmd_collect ;;
@@ -7498,6 +8192,7 @@ main() {
     doctor)       cmd_doctor ;;
     geo-update)   need_root; cmd_geo_update "$@" ;;
     firewall)     cmd_firewall "$@" ;;
+    argo)         cmd_argo "$@" ;;
     hop)          cmd_hop "$@" ;;
     -v|--version|version) echo "autoxray $AX_VERSION" ;;
     help|-h|--help) usage ;;

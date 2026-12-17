@@ -11,8 +11,9 @@
 :root{--bg:#0e1117;--card:#161b24;--card2:#1c2230;--line:#262e3d;--text:#e6e9ef;--muted:#8b95a7;--accent:#4cc2ff;--accent2:#7c8cff;--ok:#3ddc97;--warn:#ffb454;--bad:#ff6b6b}
 @media(prefers-color-scheme:light){:root{--bg:#f4f6fb;--card:#fff;--card2:#f0f3f9;--line:#e1e6f0;--text:#161b24;--muted:#5d687d;--accent:#0a84d6;--accent2:#5560e8;--ok:#16a870;--warn:#d98410;--bad:#d64545}}
 *{box-sizing:border-box;margin:0}
-body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:20px 14px 60px;-webkit-font-smoothing:antialiased}
-.wrap{max-width:1020px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:24px 28px 60px;-webkit-font-smoothing:antialiased}
+@media(max-width:720px){body{padding:14px 10px 48px}}
+.wrap{max-width:1400px;width:100%;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
 .wrap>*{min-width:0}
 .hero{background:linear-gradient(135deg,#2a3a7a,var(--accent2),var(--accent));color:#fff;border-radius:20px;padding:22px 24px}
 .hero h1{font-size:22px}.hero .sub{opacity:.88;font-size:13px;margin-top:2px}
@@ -21,7 +22,7 @@ body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMac
 .chip.on{background:#fff;color:#27304a;font-weight:600}
 .search{margin-left:auto;background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:10px;padding:7px 12px;font:inherit;font-size:14px;min-width:200px}
 .search::placeholder{color:rgba(255,255,255,.72)}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}
 .kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
 .kpi b{display:block;font-size:24px;letter-spacing:-.02em}.kpi span{color:var(--muted);font-size:12px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px}
@@ -29,9 +30,11 @@ body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMac
 .muted{color:var(--muted);font-size:12px;font-weight:400}
 .two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
 .three{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
-.days{display:flex;align-items:flex-end;gap:4px;height:100px}
-.days i{flex:1;background:var(--accent2);border-radius:3px 3px 0 0;min-height:3px;opacity:.9}
-.days i:hover{opacity:1;background:var(--accent)}
+.days{display:flex;align-items:flex-end;gap:4px;height:120px}
+.days i{flex:1;border-radius:3px 3px 0 0;min-height:3px;background:var(--card2);border:1px solid var(--line);border-bottom:0}
+.days i.on{background:var(--accent2);border-color:transparent;opacity:.92}
+.days i.on:hover{opacity:1;background:var(--accent)}
+.axis{display:flex;gap:4px;margin-top:4px}.axis span{flex:1;text-align:center;font-size:10px;color:var(--muted);white-space:nowrap}
 .row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;padding:6px 0;border-bottom:1px solid var(--line);align-items:center}
 .row:last-child{border-bottom:0}
 .row .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}
@@ -77,7 +80,7 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
 
   <div class="cards" id="kpi">{{S_KPI}}</div>
 
-  <section class="card"><h2>Баны по дням <span class="muted" id="daysNote">последние 30 дней</span></h2><div class="days" id="days">{{S_DAYS}}</div></section>
+  <section class="card"><h2>Баны по дням <span class="muted" id="daysNote">последние 30 дней</span></h2><div class="days" id="days">{{S_DAYS}}</div><div class="axis" id="daysAxis"></div></section>
 
   <section class="card"><h2>Заблокированные IP <span class="muted">нажмите на строку для деталей</span></h2><div id="ips">{{S_IPS}}</div></section>
 
@@ -149,13 +152,16 @@ var INFO = {{INFO}};
       ["Уникальных IP",fmt(ipList.length)],
       ["Ошибок входа",fmt(failed)]
     ].map(function(k){return '<div class="kpi"><b>'+k[1]+'</b><span>'+k[0]+'</span></div>'}).join("");
-    var d30=dayKeys.slice(-30), dm=Math.max.apply(null,d30.map(function(k){return (daysObj[k]&&daysObj[k].bans)||0}).concat([1]));
-    $("days").innerHTML=d30.length?d30.map(function(k){var v=(daysObj[k]&&daysObj[k].bans)||0;return '<i title="'+k+': '+fmt(v)+'" style="height:'+Math.max(3,v*100/dm)+'%"></i>'}).join(""):'<div class="empty" style="width:100%">Нет данных</div>';
+    var d30=[], nowD=new Date();
+    for(var di=29;di>=0;di--){var dd=new Date(nowD);dd.setDate(dd.getDate()-di);d30.push(dd.toISOString().slice(0,10))}
+    var dm=Math.max.apply(null,d30.map(function(k){return (daysObj[k]&&daysObj[k].bans)||0}).concat([1]));
+    $("days").innerHTML=d30.map(function(k){var v=(daysObj[k]&&daysObj[k].bans)||0;return '<i class="'+(v>0?"on":"")+'" title="'+k+': '+fmt(v)+'" style="height:'+(v>0?Math.max(4,v*100/dm):3)+'%"></i>'}).join("");
+    $("daysAxis").innerHTML=d30.map(function(k,idx){return '<span>'+(idx%5===0||idx===29?k.slice(8,10)+"."+k.slice(5,7):"")+'</span>'}).join("");
     $("ips").innerHTML=filtered.length?filtered.slice(0,50).map(function(x){
       var inf=infoTxt(x.ip), badge=x.active?'<span class="badge act">активен</span>':'<span class="badge exp">истёк</span>';
-      var jlbl=x.jail==="autoxray-404"?"404":(x.jail==="autoxray-sni"?"SNI":"SSH");
+      var jlbl=x.jail==="autoxray-404"?"404":(x.jail==="autoxray-sni"?"SNI":(x.jail==="autoxray-scanner"?"SCAN":"SSH"));
       var jbadge='<span class="badge jail">'+jlbl+'</span>';
-      var isWeb=(x.jail==="autoxray-404"||x.jail==="autoxray-sni");
+      var isWeb=(x.jail==="autoxray-404"||x.jail==="autoxray-sni"||x.jail==="autoxray-scanner");
       var target=isWeb?('Host: '+esc(x.host||"—")+(x.paths&&x.paths.length?' · пути: '+x.paths.map(esc).join(", "):'')):('SSH:'+esc(x.port||"22")+' · логины: '+((x.users&&x.users.length)?x.users.map(esc).join(", "):"—"));
       var clLbl=isWeb?"User-Agent":"Клиент / Banner";
       return '<details><summary><div class="ipmain"><span class="ipcode">'+esc(x.ip)+'</span>'+jbadge+badge+(inf?'<small class="info">'+esc(inf)+'</small>':'')+'</div><span class="muted">банов: '+fmt(x.bans)+'</span></summary>'
