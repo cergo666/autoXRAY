@@ -17,7 +17,7 @@ BOLD='\033[1m'
 DIM='\033[2m'
 NC='\033[0m'
 
-AX_RELEASE="3.16.0"
+AX_RELEASE="3.17.0"
 AX_REF_DEFAULT="main"   # при выпуске релиза заменяется на тег (см. .github/workflows/release.yml)
 AX_REF="${AUTOXRAY_REF:-$AX_REF_DEFAULT}"
 RAW="${AUTOXRAY_RAW:-https://raw.githubusercontent.com/cergo666/autoXRAY}/$AX_REF"
@@ -335,7 +335,7 @@ echo -e "${GRN}Лимиты применены. Текущий ulimit -n: $(ulim
 # ==========================================
 install_stage "2/6" "autoXRAY и шаблоны"
 echo -e "${YEL}Устанавливаем autoxray...${NC}"
-RELEASE_FILES=(autoxray templates/sub.html templates/nginx.conf templates/report.html templates/gen_page.sh templates/server_rules.py
+RELEASE_FILES=(autoxray templates/sub.html templates/nginx.conf templates/report.html templates/fail2ban_report.html templates/gen_page.sh templates/server_rules.py
                components/telegram/install.sh components/telegram/update.sh components/telegram/uninstall.sh components/telegram/artifacts.sh)
 STAGE=$(mktemp -d)
 for t in "${RELEASE_FILES[@]}"; do

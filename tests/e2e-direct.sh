@@ -170,7 +170,7 @@ grep -q "location ^~ /r/" /etc/nginx/conf.d/default.conf && pass "nginx: бло�
 EURL=$(autoxray report url erin); ET=$(jq -r '.users[] | select(.name=="erin") | .report_token' /etc/autoxray/state.json)
 [ ${#ET} = 32 ] && [ "$EURL" = "https://$DOMAIN/r/$ET/" ] && [ "$ET" != "$RT" ] && pass "у erin своя ссылка на отчёт, отдельная от списка" || fail "ссылка erin: $EURL"
 check "nginx -t с блоком отчётов" nginx -t
-[ "$(jq -r .log.loglevel /usr/local/etc/xray/config.json)" = warning ] && pass "лог доступа включён ради отчёта" || fail "лог доступа не включён"
+[ "$(jq -r .log.loglevel /usr/local/etc/xray/config.json)" = info ] && pass "лог доступа и info (для доменов) включён ради отчёта" || fail "лог доступа не включён"
 TOKEN_E=$(jq -r '.users[] | select(.name=="erin").token' /etc/autoxray/state.json)
 for _ in 1 2 3 4 5 6 7 8 9 10; do   # nginx -s reload асинхронный: воркеры подхватывают конфиг не мгновенно
   code=$(curl -s --max-time 8 -o /dev/null -w '%{http_code}' "https://$DOMAIN/r/$ET/"); [ "$code" = 200 ] && break; sleep 0.5

@@ -325,8 +325,8 @@ echo 20 >"$FIXTURE/total_failed"
 f2b_stats_collect
 jq -e '.initialized == true and .totals.bans == 30 and .totals.failed == 20' "$F2B_STATS" >/dev/null
 
-# Simulate new ban + notification enabled
-st_edit '.fail2ban.notify = true'
+# Simulate new ban + notification enabled (interval=0 for immediate)
+st_edit '.fail2ban.notify = true | .fail2ban.notify_interval = 0'
 printf '198.51.100.21\n' >>"$FIXTURE/bans"
 echo 31 >"$FIXTURE/total_banned"
 echo 23 >"$FIXTURE/total_failed"
@@ -334,11 +334,52 @@ f2b_stats_collect
 jq -e '.totals.bans == 31 and .totals.failed == 23 and .ips["198.51.100.21"].bans == 1' "$F2B_STATS" >/dev/null
 assert_contains "$TG_MSG" '198.51.100.21'
 
+# Rate-limiting (notify_interval=60): suppress within 60m, then flush when aged
+TG_MSG=''
+st_edit '.fail2ban.notify_interval = 60'
+printf '198.51.100.22\n' >>"$FIXTURE/bans"
+echo 32 >"$FIXTURE/total_banned"
+echo 26 >"$FIXTURE/total_failed"
+f2b_stats_collect
+[[ -z $TG_MSG ]] || { echo "FAIL: rate-limit did not suppress: $TG_MSG"; exit 1; }
+jq -e '(.pending_notify | length) == 1' "$F2B_STATS" >/dev/null
+jq '.last_notified_at = 1' "$F2B_STATS" >"$F2B_STATS.tmp" && mv "$F2B_STATS.tmp" "$F2B_STATS"
+f2b_stats_collect
+assert_contains "$TG_MSG" '198.51.100.22'
+jq -e '(.pending_notify | length) == 0' "$F2B_STATS" >/dev/null
+
+# Forensic enrichment + HTML report + bot f2b:rep
+export AX_F2B_JOURNAL_FILE="$FIXTURE/ssh.log"
+export AX_IPINFO_FAKE="$FIXTURE/ipinfo.tsv"
+export AX_REPORT_WEB="$FIXTURE/web"
+export REPORT_WEB="$FIXTURE/web"
+mkdir -p "$REPORT_WEB"
+cat >"$AX_F2B_JOURNAL_FILE" <<'LOG'
+2026-12-17T08:00:01+00:00 host sshd[10]: Invalid user admin from 198.51.100.22 port 55123
+2026-12-17T08:00:02+00:00 host sshd[10]: Failed password for invalid user admin from 198.51.100.22 port 55123 ssh2
+2026-12-17T08:00:03+00:00 host sshd[11]: kex_exchange_identification: banner: SSH-2.0-libssh_0.10.6 from 198.51.100.22 port 55123
+2026-12-17T08:01:00+00:00 host sshd[12]: Did not receive identification string from 198.51.100.21 port 44444
+LOG
+printf '198.51.100.22\tNL\t24940\tHETZNER\tscanner.example\n' >"$AX_IPINFO_FAKE"
+enr_json=$(f2b_enrich_ips 198.51.100.22 198.51.100.21)
+jq -e '.["198.51.100.22"].reason == "Перебор паролей" and (.["198.51.100.22"].users | index("admin") != null) and .["198.51.100.22"].client == "SSH-2.0-libssh_0.10.6" and .["198.51.100.21"].reason == "Сканер / без приветствия SSH"' <<<"$enr_json" >/dev/null
+export TPL_DIR="$PWD/templates"
+TG_DOC=''
+tg_document() { TG_DOC="$2"; }
+st_edit '.domain = "vpn.test"'
+callback 10001 10001 private 'f2b:rep'
+[[ -s $TG_DOC ]]
+grep -Fq 'HETZNER' "$TG_DOC"
+grep -Fq 'Перебор паролей' "$TG_DOC"
+grep -Fq 'admin' "$TG_DOC"
+grep -Fq 'SSH-2.0-libssh_0.10.6' "$TG_DOC"
+printf 'OK: forensic enrichment, notify rate-limiting, and HTML report\n'
+
 # Simulate fail2ban restart (counter reset to 1)
 echo 1 >"$FIXTURE/total_banned"
 echo 3 >"$FIXTURE/total_failed"
 f2b_stats_collect
-jq -e '.totals.bans == 32 and .totals.failed == 26' "$F2B_STATS" >/dev/null
+jq -e '.totals.bans == 33 and .totals.failed == 29' "$F2B_STATS" >/dev/null
 
 # Bot stats view and period switch
 callback 10001 10001 private 'f2b:stats:7'

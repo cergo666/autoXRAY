@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="color-scheme" content="dark light">
+<title>Fail2ban SSH · {{DOMAIN}}</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234cc2ff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z'/%3E%3C/svg%3E">
+<style>
+:root{--bg:#0e1117;--card:#161b24;--card2:#1c2230;--line:#262e3d;--text:#e6e9ef;--muted:#8b95a7;--accent:#4cc2ff;--accent2:#7c8cff;--ok:#3ddc97;--warn:#ffb454;--bad:#ff6b6b}
+@media(prefers-color-scheme:light){:root{--bg:#f4f6fb;--card:#fff;--card2:#f0f3f9;--line:#e1e6f0;--text:#161b24;--muted:#5d687d;--accent:#0a84d6;--accent2:#5560e8;--ok:#16a870;--warn:#d98410;--bad:#d64545}}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:20px 14px 60px;-webkit-font-smoothing:antialiased}
+.wrap{max-width:1020px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
+.wrap>*{min-width:0}
+.hero{background:linear-gradient(135deg,#2a3a7a,var(--accent2),var(--accent));color:#fff;border-radius:20px;padding:22px 24px}
+.hero h1{font-size:22px}.hero .sub{opacity:.88;font-size:13px;margin-top:2px}
+.bar-top{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:16px}
+.chip{appearance:none;background:rgba(255,255,255,.18);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:10px;padding:7px 12px;font:inherit;font-size:14px;cursor:pointer}
+.chip.on{background:#fff;color:#27304a;font-weight:600}
+.search{margin-left:auto;background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.35);border-radius:10px;padding:7px 12px;font:inherit;font-size:14px;min-width:200px}
+.search::placeholder{color:rgba(255,255,255,.72)}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px}
+.kpi b{display:block;font-size:24px;letter-spacing:-.02em}.kpi span{color:var(--muted);font-size:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px}
+.card h2{font-size:15px;margin-bottom:12px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+.muted{color:var(--muted);font-size:12px;font-weight:400}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.three{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
+.days{display:flex;align-items:flex-end;gap:4px;height:100px}
+.days i{flex:1;background:var(--accent2);border-radius:3px 3px 0 0;min-height:3px;opacity:.9}
+.days i:hover{opacity:1;background:var(--accent)}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;padding:6px 0;border-bottom:1px solid var(--line);align-items:center}
+.row:last-child{border-bottom:0}
+.row .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:14px}
+.row .val{font-variant-numeric:tabular-nums;font-size:13px;color:var(--muted)}
+.row .track{grid-column:1/3;height:5px;background:var(--card2);border-radius:99px;overflow:hidden}
+.row .track i{display:block;height:100%;background:linear-gradient(90deg,var(--accent2),var(--bad));border-radius:99px}
+details{border-bottom:1px solid var(--line);padding:9px 0}details:last-child{border-bottom:0}
+summary{cursor:pointer;display:flex;justify-content:space-between;gap:10px;font-size:14px;list-style:none;align-items:flex-start}
+summary::-webkit-details-marker{display:none}
+.ipmain{min-width:0;flex:1}
+.ipcode{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:600}
+.badge{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;margin-left:6px;vertical-align:1px}
+.badge.act{background:rgba(255,107,107,.16);color:var(--bad);border:1px solid rgba(255,107,107,.35)}
+.badge.exp{background:var(--card2);color:var(--muted);border:1px solid var(--line)}
+.info{display:block;font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:1px}
+details .sub{margin:8px 0 2px 12px;padding:8px 10px;background:var(--card2);border-radius:10px;font-size:12.5px;display:grid;gap:4px}
+details .sub .kv{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+details .sub .kv span:first-child{color:var(--muted)}
+details .sample{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;color:var(--muted);word-break:break-all;margin-top:4px;padding-top:4px;border-top:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th{color:var(--muted);font-weight:500;text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+td{padding:6px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;vertical-align:top}
+.empty{color:var(--muted);padding:16px 0;text-align:center;font-size:14px}
+footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
+</style>
+</head>
+<body>
+<noscript><style>.bar-top{display:none}</style></noscript>
+<div class="wrap">
+  <section class="hero">
+    <h1>🛡 Fail2ban SSH · {{DOMAIN}}</h1>
+    <div class="sub">Обновлено {{GENERATED}} (время сервера)</div>
+    <div class="sub" id="snote">Сводка за последние 7 дней. Переключение периода и поиск работают в браузере.</div>
+    <div class="bar-top">
+      <button class="chip" data-p="1">24 часа</button>
+      <button class="chip" data-p="7">7 дней</button>
+      <button class="chip" data-p="30">30 дней</button>
+      <button class="chip" data-p="all">Всё время</button>
+      <input class="search" id="q" type="search" placeholder="Поиск IP, логин, причина, страна...">
+    </div>
+  </section>
+
+  <div class="cards" id="kpi">{{S_KPI}}</div>
+
+  <section class="card"><h2>Баны по дням <span class="muted" id="daysNote">последние 30 дней</span></h2><div class="days" id="days">{{S_DAYS}}</div></section>
+
+  <section class="card"><h2>Заблокированные IP <span class="muted">нажмите на строку для деталей</span></h2><div id="ips">{{S_IPS}}</div></section>
+
+  <div class="three">
+    <section class="card"><h2>Страны</h2><div id="cc">{{S_CC}}</div></section>
+    <section class="card"><h2>Куда стучались (логины)</h2><div id="users">{{S_USERS}}</div></section>
+    <section class="card"><h2>Причины банов</h2><div id="reasons">{{S_REASONS}}</div></section>
+  </div>
+
+  <section class="card"><h2>Журнал событий</h2>
+    <table><thead><tr><th>Время</th><th>Событие</th><th>Адрес</th><th>Детали</th><th>Источник</th></tr></thead><tbody id="events">{{S_EVENTS}}</tbody></table>
+  </section>
+
+  <footer>Данные собираются из Fail2ban (jail sshd) и системного журнала SSH. Информация о стране и ASN определяется по IP.</footer>
+</div>
+
+<script>
+var DATA = {{DATA}};
+var INFO = {{INFO}};
+(function(){
+  var $=function(i){return document.getElementById(i)};
+  var period="7", query="";
+  function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+  function fmt(n){return (n||0).toLocaleString("ru-RU")}
+  function fmtTs(ts){if(!ts)return "—";var d=new Date(ts*1000);return d.toLocaleString("ru-RU",{year:"2-digit",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"})}
+  function flag(cc){return /^[A-Z]{2}$/.test(cc||"")?String.fromCodePoint.apply(null,cc.split("").map(function(c){return c.charCodeAt(0)+127397})):""}
+  function infoTxt(ip){var x=INFO[ip];if(!x)return "";var p=[];if(x.cc)p.push(flag(x.cc)+" "+x.cc);if(x.asn)p.push("AS"+x.asn+(x.as?" "+x.as:""));if(x.ptr)p.push(x.ptr);return p.join(" · ")}
+  function dayCutoff(p){if(p==="all")return "";var d=new Date();d.setDate(d.getDate()-(+p-1));return d.toISOString().slice(0,10)}
+  function rows(el,list,total,fmtName){
+    if(!list.length){el.innerHTML='<div class="empty">Нет данных</div>';return}
+    var max=list[0][1]||1;
+    el.innerHTML=list.map(function(x){
+      var p=total?Math.round(x[1]*1000/total)/10:0;
+      return '<div class="row"><div class="name">'+(fmtName?fmtName(x[0]):esc(x[0]))+'</div><div class="val">'+fmt(x[1])+' · '+p+'%</div><div class="track"><i style="width:'+(x[1]*100/max)+'%"></i></div></div>'}).join("");
+  }
+  function top(map,n){return Object.keys(map).map(function(k){return [k,map[k]]}).sort(function(a,b){return b[1]-a[1]}).slice(0,n)}
+  function render(){
+    document.querySelectorAll(".chip").forEach(function(c){c.classList.toggle("on",c.dataset.p===period)});
+    var daysObj=DATA.days||{}, dayKeys=Object.keys(daysObj).sort();
+    var cut=dayCutoff(period), activeSet={};
+    (DATA.active_ips||[]).forEach(function(ip){activeSet[ip]=1});
+    var bans=0, failed=0, ipCounts={}, ipsMeta=DATA.ips||{};
+    if(period==="all"){
+      bans=(DATA.totals&&DATA.totals.bans)||0;
+      failed=(DATA.totals&&DATA.totals.failed)||0;
+      Object.keys(ipsMeta).forEach(function(ip){ipCounts[ip]=(ipsMeta[ip]&&ipsMeta[ip].bans)||1});
+    }else{
+      dayKeys.forEach(function(d){
+        if(d>=cut){
+          var o=daysObj[d]||{};
+          bans+=o.bans||0; failed+=o.failed||0;
+          Object.keys(o.ips||{}).forEach(function(ip){ipCounts[ip]=(ipCounts[ip]||0)+(o.ips[ip]||0)});
+        }
+      });
+    }
+    var ipList=Object.keys(ipCounts).map(function(ip){
+      var m=ipsMeta[ip]||{};
+      return {ip:ip,bans:ipCounts[ip],active:!!activeSet[ip],first:m.first||0,last:m.last||0,
+        reason:m.reason||"",users:m.users||[],client:m.client||"",port:m.port||"22",attempts:m.attempts||0,sample:m.sample||""};
+    }).sort(function(a,b){return (b.active-a.active)||(b.bans-a.bans)||(b.last-a.last)});
+    var q=query.trim().toLowerCase();
+    var filtered=q?ipList.filter(function(x){
+      var hay=(x.ip+" "+x.reason+" "+(x.users||[]).join(" ")+" "+x.client+" "+infoTxt(x.ip)).toLowerCase();
+      return hay.indexOf(q)>=0;
+    }):ipList;
+    $("kpi").innerHTML=[
+      ["Активных банов",fmt((DATA.active_ips||[]).length)],
+      ["Банов за период",fmt(bans)],
+      ["Уникальных IP",fmt(ipList.length)],
+      ["Ошибок входа",fmt(failed)]
+    ].map(function(k){return '<div class="kpi"><b>'+k[1]+'</b><span>'+k[0]+'</span></div>'}).join("");
+    var d30=dayKeys.slice(-30), dm=Math.max.apply(null,d30.map(function(k){return (daysObj[k]&&daysObj[k].bans)||0}).concat([1]));
+    $("days").innerHTML=d30.length?d30.map(function(k){var v=(daysObj[k]&&daysObj[k].bans)||0;return '<i title="'+k+': '+fmt(v)+'" style="height:'+Math.max(3,v*100/dm)+'%"></i>'}).join(""):'<div class="empty" style="width:100%">Нет данных</div>';
+    $("ips").innerHTML=filtered.length?filtered.slice(0,50).map(function(x){
+      var inf=infoTxt(x.ip), badge=x.active?'<span class="badge act">активен</span>':'<span class="badge exp">истёк</span>';
+      var us=(x.users&&x.users.length)?x.users.map(esc).join(", "):"—";
+      return '<details><summary><div class="ipmain"><span class="ipcode">'+esc(x.ip)+'</span>'+badge+(inf?'<small class="info">'+esc(inf)+'</small>':'')+'</div><span class="muted">банов: '+fmt(x.bans)+'</span></summary>'
+        +'<div class="sub">'
+        +'<div class="kv"><span>Когда</span><span>'+esc(fmtTs(x.first))+' — '+esc(fmtTs(x.last))+'</span></div>'
+        +'<div class="kv"><span>Почему</span><span>'+esc(x.reason||"Не зафиксировано в свежем журнале")+'</span></div>'
+        +'<div class="kv"><span>Куда стучался</span><span>SSH:'+esc(x.port||"22")+' · логины: '+us+'</span></div>'
+        +(x.client?'<div class="kv"><span>Клиент / Banner</span><span>'+esc(x.client)+'</span></div>':'')
+        +(x.attempts?'<div class="kv"><span>Попыток в логе</span><span>'+fmt(x.attempts)+'</span></div>':'')
+        +(x.sample?'<div class="sample">'+esc(x.sample)+'</div>':'')
+        +'</div></details>';
+    }).join(""):'<div class="empty">Нет данных</div>';
+    var ccMap={}, uMap={}, rMap={}, totIp=ipList.length||1;
+    ipList.forEach(function(x){
+      var inf=INFO[x.ip];
+      if(inf&&inf.cc)ccMap[inf.cc]=(ccMap[inf.cc]||0)+1;
+      (x.users||[]).forEach(function(u){uMap[u]=(uMap[u]||0)+1});
+      if(x.reason)rMap[x.reason]=(rMap[x.reason]||0)+1;
+    });
+    rows($("cc"),top(ccMap,8),totIp,function(c){return flag(c)+" "+esc(c)});
+    rows($("users"),top(uMap,8),totIp);
+    rows($("reasons"),top(rMap,8),totIp);
+    var ev=(DATA.events||[]).slice().reverse().slice(0,30);
+    $("events").innerHTML=ev.length?ev.map(function(e){
+      var inf=INFO[e.ip], cc=(inf&&inf.cc)?flag(inf.cc)+" "+inf.cc:"";
+      var det=[e.reason||"",(e.users&&e.users.length)?"логины: "+e.users.join(", "):"",e.client||""].filter(Boolean).join(" · ");
+      return '<tr><td>'+esc(fmtTs(e.ts))+'</td><td>'+esc(e.action)+'</td><td class="ipcode">'+esc(e.ip)+(cc?' <span class="muted">'+esc(cc)+'</span>':'')+'</td><td>'+esc(det||"—")+'</td><td>'+esc(e.by||"—")+'</td></tr>';
+    }).join(""):'<tr><td colspan="5" class="empty">Событий пока нет</td></tr>';
+  }
+  document.addEventListener("click",function(e){var c=e.target.closest(".chip");if(c){period=c.dataset.p;render()}});
+  $("q").oninput=function(){query=this.value;render()};
+  render();
+  var sn=$("snote");if(sn)sn.parentNode.removeChild(sn);
+})();
+</script>
+</body>
+</html>

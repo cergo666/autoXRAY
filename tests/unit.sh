@@ -159,6 +159,24 @@ rm -f "$rp_empty"
 jq -e '.total == 2 and .blocked == 1 and .filtered == 8 and .out["block-bt"] == 1' <<<"$rp_json" >/dev/null \
   && ok_test "REPORT_MERGE_JQ: total=2, blocked=1 (block-bt), filtered=8" || fail_test "REPORT_MERGE_JQ: $rp_json"
 
+rp_err=$(mktemp)
+cat >"$rp_err" <<'ERR'
+2026/12/17 10:00:01.100000 [Info] [1001] proxy/vless/inbound: received request for tcp:142.250.185.14:443
+2026/12/17 10:00:01.110000 [Info] [1001] app/dispatcher: sniffed domain: youtube.com
+2026/12/17 10:00:02.200000 [Info] [1002] proxy/vless/inbound: received request for tcp:104.16.249.249:443
+2026/12/17 10:00:02.210000 [Info] [1002] app/dispatcher: sniffed domain: cloudflare-dns.com
+ERR
+rp_acc=$(cat <<'ACC'
+2026/12/17 10:00:01.120000 from 10.0.0.1:1001 accepted tcp:142.250.185.14:443 [in >> direct] email: u1
+2026/12/17 10:00:02.220000 from 10.0.0.1:1002 accepted tcp:104.16.249.249:443 [in >> direct] email: u1
+ACC
+)
+rp_sniff=$(report_parse 1 "" 1 "$rp_err" <<<"$rp_acc")
+rm -f "$rp_err"
+[[ $rp_sniff == *$'\t'"youtube.com"$'\t'"443"* ]] && ok_test "sniffing: IP заменён на домен youtube.com" || fail_test "sniffing youtube.com: $rp_sniff"
+[[ $rp_sniff != *"cloudflare-dns.com"* && $rp_sniff == *$'\t'"-1"$'\t\t\t\t\t'"1"$'\t\t'* ]] \
+  && ok_test "sniffing: DoH IP распознан как cloudflare-dns.com и отфильтрован" || fail_test "sniffing DoH: $rp_sniff"
+
 echo
 echo "================================"
 echo "  ✅ пройдено: $PASS"
