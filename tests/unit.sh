@@ -166,6 +166,48 @@ REPORT_DATA="$rp_dbdir"
 report_db_ingest <<<"$rp_flt"
 rp_db_cnt=$(python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT SUM(cnt) FROM visits WHERE host=\"example.com\"").fetchone()[0])' "$REPORT_DATA/reports.db")
 [[ $rp_db_cnt == "1" ]] && ok_test "report_db_ingest: запись в SQLite reports.db" || fail_test "report_db_ingest: $rp_db_cnt"
+rp_db_meta=$(python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT SUM(filtered) FROM daily_meta WHERE user=\"u1\"").fetchone()[0])' "$REPORT_DATA/reports.db")
+[[ $rp_db_meta == "8" ]] && ok_test "report_db_ingest: запись счётчика filtered в daily_meta" || fail_test "report_db_ingest meta: $rp_db_meta"
+
+# Проверка report_ingest -> только SQLite (без суточных JSON), report_data, миграция legacy JSON, prune и purge
+rp_st_bak="${STATE:-}"
+STATE="$rp_dbdir/state.json"
+cat >"$STATE" <<'JSON'
+{"reports":{"keep_days":30,"filter_noise":true,"noise_exclude":["telemetry.example.net"]},"users":[{"name":"u1","enabled":true,"report":true},{"name":"u2","enabled":true,"report":false}]}
+JSON
+rp_log_file="$rp_dbdir/acc.log"
+printf '%s\n' "$rp_log" >"$rp_log_file"
+printf '2026/12/18 10:00:08.0 from 10.0.0.2:1111 accepted tcp:hidden.example.com:443 [in >> direct] email: u2\n' >>"$rp_log_file"
+rm -f "$REPORT_DATA/reports.db"
+report_ingest "$rp_log_file"
+[[ -s $REPORT_DATA/reports.db && ! -e $REPORT_DATA/u1 ]] \
+  && ok_test "report_ingest: пишет только в SQLite reports.db без создания суточных JSON" || fail_test "report_ingest created JSON or missed db"
+rp_u2_cnt=$(python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT COUNT(*) FROM visits WHERE user=\"u2\"").fetchone()[0])' "$REPORT_DATA/reports.db")
+[[ $rp_u2_cnt == "0" ]] && ok_test "report_ingest: пропускает пользователей с выключенным отчётом" || fail_test "report_ingest u2=$rp_u2_cnt"
+
+rp_exp=$(report_data u1)
+jq -e 'length == 1 and .[0].total == 2 and .[0].blocked == 1 and .[0].filtered == 8 and (.[0].hours | length == 24) and .[0].hosts["example.com"] == 1 and .[0].hd["example.com"].s["10.0.0.1"].n == 1' <<<"$rp_exp" >/dev/null \
+  && ok_test "report_data: экспорт дня из SQLite в формате report.html" || fail_test "report_data export: $rp_exp"
+
+# Миграция legacy JSON: старый день -> legacy_days; день уже в visits -> не дублируется
+mkdir -p "$REPORT_DATA/u1"
+echo '{"date":"2026-12-01","total":5,"blocked":1,"filtered":2,"hours":[0,0,0,0,0,0,0,0,0,0,5,0,0,0,0,0,0,0,0,0,0,0,0,0],"hosts":{"legacy.test":5},"ports":{"443":5},"out":{"direct":5},"src":{"10.0.0.9":{"n":5,"first":"10:00:00","last":"10:01:00","hosts":{"legacy.test":5}}}}' >"$REPORT_DATA/u1/2026-12-01.json"
+echo '{"date":"2026-12-16","total":99,"hosts":{"dup.test":99}}' >"$REPORT_DATA/u1/2026-12-16.json"
+rp_exp2=$(report_data u1)
+[[ ! -e $REPORT_DATA/u1/2026-12-01.json && ! -e $REPORT_DATA/u1/2026-12-16.json ]] \
+  && ok_test "report_db_migrate_json: мигрировал и удалил старые JSON" || fail_test "report_db_migrate_json left json"
+jq -e 'length == 2 and (map(select(.date == "2026-12-01"))[0].hosts["legacy.test"] == 5) and (map(select(.date == "2026-12-16"))[0].total == 2)' <<<"$rp_exp2" >/dev/null \
+  && ok_test "report_db_migrate_json: без двойного учёта уже существующих в visits дат" || fail_test "report_db_migrate_json data: $rp_exp2"
+
+report_db_prune "2026-12-10"
+rp_exp3=$(report_data u1)
+jq -e 'length == 1 and .[0].date == "2026-12-16"' <<<"$rp_exp3" >/dev/null \
+  && ok_test "report_db_prune: удаляет старые дни из visits и legacy_days" || fail_test "report_db_prune: $rp_exp3"
+
+report_db_purge_user u1
+rp_left=$(python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT COUNT(*) FROM visits WHERE user=\"u1\"").fetchone()[0] + c.execute("SELECT COUNT(*) FROM daily_meta WHERE user=\"u1\"").fetchone()[0])' "$REPORT_DATA/reports.db")
+[[ $rp_left == "0" ]] && ok_test "report_db_purge_user: удаляет данные пользователя из reports.db" || fail_test "report_db_purge_user: $rp_left"
+STATE="$rp_st_bak"
 rm -rf "$rp_dbdir"
 
 rp_err=$(mktemp)

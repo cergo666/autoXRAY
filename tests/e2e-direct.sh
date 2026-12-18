@@ -187,10 +187,14 @@ curl -sS -o /dev/null --max-time 15 --socks5-hostname 127.0.0.1:10808 http://exa
 for _ in 1 2; do via_proxy ok.txt >/dev/null; done
 client_stop
 autoxray ipwatch
-EDAY=$(ls /etc/autoxray/reports/erin/*.json 2>/dev/null | head -n1)
-[ -n "$EDAY" ] && pass "суточный файл данных создан" || fail "нет суточного файла"
-jq -e '.total >= 2 and (.hosts | has("93.184.216.34")) and (.src | has("127.0.0.1")) and (.out.direct >= 2) and (.hours | length == 24)' "$EDAY" >/dev/null && pass "агрегаты: адрес назначения, IP клиента, выход, часы" || { fail "агрегаты не сошлись"; jq -c . "$EDAY"; }
-jq -e '.hosts | has("example.com")' "$EDAY" >/dev/null && pass "в отчёте виден домен, который запросил клиент" || { fail "домен example.com не попал в отчёт"; jq -c '.hosts' "$EDAY"; }
+[ -s /etc/autoxray/reports/reports.db ] && [ "$(stat -c %a /etc/autoxray/reports/reports.db)" = 600 ] && [ ! -e /etc/autoxray/reports/erin ] \
+  && pass "данные отчёта записаны в SQLite reports.db (600) без суточных JSON" \
+  || fail "ожидался reports.db (600) без каталога /etc/autoxray/reports/erin"
+ERIN_DAYS=$(bash -c 'AX_UNIT_TEST=1 source /usr/local/bin/autoxray; report_data erin')
+jq -e 'length >= 1 and .[0].total >= 2 and (.[0].hosts | has("93.184.216.34")) and (.[0].src | has("127.0.0.1")) and (.[0].out.direct >= 2) and (.[0].hours | length == 24)' <<<"$ERIN_DAYS" >/dev/null \
+  && pass "агрегаты: адрес назначения, IP клиента, выход, часы" || { fail "агрегаты не сошлись"; echo "$ERIN_DAYS"; }
+jq -e '.[0].hosts | has("example.com")' <<<"$ERIN_DAYS" >/dev/null \
+  && pass "в отчёте виден домен, который запросил клиент" || { fail "домен example.com не попал в отчёт"; jq -c '.[0].hosts' <<<"$ERIN_DAYS"; }
 printf '93.184.216.34\tUS\t15133\tEDGECAST NETWORKS\tptr.example.net\n127.0.0.1\tZZ\t1\tNEVER\tnever.example\n' > /tmp/ipf.tsv
 AX_IPINFO_FAKE=/tmp/ipf.tsv autoxray report build erin >/dev/null
 curl -fsS --max-time 8 "https://$DOMAIN/r/$ET/" -o /tmp/report.html
@@ -203,8 +207,12 @@ autoxray report icons on >/dev/null
 autoxray report summary erin | grep -q 'EDGECAST NETWORKS' && autoxray report summary erin | grep -q 'Куда ходил' && pass "report summary: текстовая сводка с описанием адресов" || fail "report summary"
 grep -q '93.184.216.34' /tmp/report.html && ! grep -q '</script>.evil' /tmp/report.html && pass "html отчёта содержит данные и безопасен" || fail "html отчёта"
 [ "$(stat -c %a /etc/autoxray/reports)" = 700 ] && pass "данные отчётов закрыты (700)" || fail "права данных отчётов"
+mkdir -p /etc/autoxray/reports/erin
 echo '{"date":"2000-01-01","total":1,"hosts":{"old.test":1},"hours":[]}' > /etc/autoxray/reports/erin/2000-01-01.json
-autoxray report keep 7 >/dev/null; [ ! -e /etc/autoxray/reports/erin/2000-01-01.json ] && pass "старые дни удаляются по сроку хранения" || fail "retention не сработал"
+python3 -c 'import sqlite3; c=sqlite3.connect("/etc/autoxray/reports/reports.db"); c.execute("INSERT OR REPLACE INTO visits VALUES (\"erin\",\"2000-01-01\",0,\"127.0.0.1\",\"old.test\",\"443\",\"direct\",1,\"00:00:00\",\"00:00:00\")"); c.commit()'
+autoxray report keep 7 >/dev/null
+OLD_DB_CNT=$(python3 -c 'import sqlite3; c=sqlite3.connect("/etc/autoxray/reports/reports.db"); print(c.execute("SELECT COUNT(*) FROM visits WHERE user=\"erin\" AND date=\"2000-01-01\"").fetchone()[0])')
+[ ! -e /etc/autoxray/reports/erin/2000-01-01.json ] && [ "$OLD_DB_CNT" = 0 ] && pass "старые дни удаляются по сроку хранения" || fail "retention не сработал ($OLD_DB_CNT)"
 autoxray user set erin --report off >/dev/null 2>&1
 [ ! -d "/var/lib/autoxray/reports/$ET" ] && pass "после выключения папка отчёта удалена" || fail "папка отчёта осталась"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -212,7 +220,9 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 done
 [ "$code" = 404 ] && pass "после выключения адрес отчёта не отдаётся" || fail "адрес отчёта: $code"
 [ "$(jq -r .log.loglevel /usr/local/etc/xray/config.json)" = none ] && pass "лог доступа снова выключен" || fail "лог доступа остался"
-autoxray report purge erin >/dev/null; [ ! -d /etc/autoxray/reports/erin ] && pass "purge удаляет накопленные данные" || fail "purge"
+autoxray report purge erin >/dev/null
+PURGE_DB_CNT=$(python3 -c 'import sqlite3; c=sqlite3.connect("/etc/autoxray/reports/reports.db"); print(c.execute("SELECT COUNT(*) FROM visits WHERE user=\"erin\"").fetchone()[0])')
+[ ! -d /etc/autoxray/reports/erin ] && [ "$PURGE_DB_CNT" = 0 ] && pass "purge удаляет накопленные данные" || fail "purge ($PURGE_DB_CNT)"
 autoxray user del erin >/dev/null
 
 step "WARP: регистрация (заглушка Cloudflare API) + настоящий xray -test с wireguard-outbound"

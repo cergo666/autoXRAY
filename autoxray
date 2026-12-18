@@ -3572,26 +3572,18 @@ REPORT_MERGE_JQ='
      else . end)
   | .src |= with_entries(.value.hosts |= (if length > 300 then (to_entries | sort_by(-.value) | .[:200] | from_entries) else . end))'
 
-report_db_ingest() { # rows on stdin
+report_db_migrate_json() {
   command -v python3 >/dev/null 2>&1 || return 0
+  compgen -G "$REPORT_DATA/*/*.json" >/dev/null 2>&1 || return 0
   mkdir -p "$REPORT_DATA" 2>/dev/null || return 0
   chmod 700 "$REPORT_DATA" 2>/dev/null || true
   python3 -c '
-import os, sqlite3, sys
+import glob, json, os, sqlite3, sys
 
-db_path = sys.argv[1]
-rows = []
-for line in sys.stdin:
-    p = line.rstrip("\r\n").split("\t")
-    if len(p) < 10 or p[2] == "-1":
-        continue
-    try:
-        hr = int(p[2]); cnt = int(p[7])
-    except ValueError:
-        continue
-    rows.append((p[0], p[1].replace("/", "-"), hr, p[3], p[4], p[5], p[6], cnt, p[8], p[9]))
-
-if not rows:
+base = sys.argv[1]
+db_path = os.path.join(base, "reports.db")
+files = sorted(glob.glob(os.path.join(base, "*", "*.json")))
+if not files:
     sys.exit(0)
 
 conn = sqlite3.connect(db_path, timeout=10)
@@ -3613,14 +3605,146 @@ conn.execute("""
 """)
 conn.execute("CREATE INDEX IF NOT EXISTS idx_visits_ud ON visits(user, date)")
 conn.execute("CREATE INDEX IF NOT EXISTS idx_visits_uh ON visits(user, host)")
-conn.executemany("""
-    INSERT INTO visits(user, date, hour, src, host, port, out, cnt, first_t, last_t)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(user, date, hour, src, host, port, out) DO UPDATE SET
-        cnt = cnt + excluded.cnt,
-        first_t = CASE WHEN excluded.first_t != "" AND (first_t = "" OR excluded.first_t < first_t) THEN excluded.first_t ELSE first_t END,
-        last_t = CASE WHEN excluded.last_t > last_t THEN excluded.last_t ELSE last_t END
-""", rows)
+conn.execute("""
+    CREATE TABLE IF NOT EXISTS daily_meta (
+        user TEXT NOT NULL,
+        date TEXT NOT NULL,
+        filtered INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user, date)
+    )
+""")
+conn.execute("""
+    CREATE TABLE IF NOT EXISTS legacy_days (
+        user TEXT NOT NULL,
+        date TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (user, date)
+    )
+""")
+
+for f in files:
+    user = os.path.basename(os.path.dirname(f))
+    stem = os.path.splitext(os.path.basename(f))[0]
+    try:
+        with open(f, "r", encoding="utf-8") as fh:
+            obj = json.load(fh)
+    except Exception:
+        obj = None
+    if isinstance(obj, dict) and (obj.get("total") or obj.get("hosts") or obj.get("filtered")):
+        day = str(obj.get("date") or stem).replace("/", "-")
+        filtered = int(obj.get("filtered") or 0)
+        has_visits = conn.execute("SELECT 1 FROM visits WHERE user = ? AND date = ? LIMIT 1", (user, day)).fetchone()
+        if has_visits:
+            if filtered > 0:
+                conn.execute("INSERT OR IGNORE INTO daily_meta(user, date, filtered) VALUES (?, ?, ?)", (user, day, filtered))
+        else:
+            obj["date"] = day
+            conn.execute("INSERT OR REPLACE INTO legacy_days(user, date, data) VALUES (?, ?, ?)", (user, day, json.dumps(obj, separators=(",", ":"), ensure_ascii=False)))
+    try:
+        os.remove(f)
+    except OSError:
+        pass
+    udir = os.path.dirname(f)
+    try:
+        if not os.listdir(udir):
+            os.rmdir(udir)
+    except OSError:
+        pass
+
+conn.commit()
+conn.close()
+try:
+    os.chmod(db_path, 0o600)
+except OSError:
+    pass
+' "$REPORT_DATA" 2>/dev/null || true
+}
+
+report_db_ingest() { # rows on stdin
+  command -v python3 >/dev/null 2>&1 || return 0
+  mkdir -p "$REPORT_DATA" 2>/dev/null || return 0
+  chmod 700 "$REPORT_DATA" 2>/dev/null || true
+  python3 -c '
+import os, sqlite3, sys
+
+db_path = sys.argv[1]
+rows = []
+meta_rows = []
+for line in sys.stdin:
+    p = line.rstrip("\r\n").split("\t")
+    if len(p) < 8:
+        continue
+    day = p[1].replace("/", "-")
+    if p[2] == "-1":
+        try:
+            fcnt = int(p[7])
+        except ValueError:
+            continue
+        if fcnt > 0:
+            meta_rows.append((p[0], day, fcnt))
+        continue
+    if len(p) < 10:
+        continue
+    try:
+        hr = int(p[2]); cnt = int(p[7])
+    except ValueError:
+        continue
+    rows.append((p[0], day, hr, p[3], p[4], p[5], p[6], cnt, p[8], p[9]))
+
+if not rows and not meta_rows:
+    sys.exit(0)
+
+conn = sqlite3.connect(db_path, timeout=10)
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("""
+    CREATE TABLE IF NOT EXISTS visits (
+        user TEXT NOT NULL,
+        date TEXT NOT NULL,
+        hour INTEGER NOT NULL,
+        src TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port TEXT NOT NULL,
+        out TEXT NOT NULL,
+        cnt INTEGER NOT NULL,
+        first_t TEXT NOT NULL,
+        last_t TEXT NOT NULL,
+        PRIMARY KEY (user, date, hour, src, host, port, out)
+    )
+""")
+conn.execute("CREATE INDEX IF NOT EXISTS idx_visits_ud ON visits(user, date)")
+conn.execute("CREATE INDEX IF NOT EXISTS idx_visits_uh ON visits(user, host)")
+conn.execute("""
+    CREATE TABLE IF NOT EXISTS daily_meta (
+        user TEXT NOT NULL,
+        date TEXT NOT NULL,
+        filtered INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user, date)
+    )
+""")
+conn.execute("""
+    CREATE TABLE IF NOT EXISTS legacy_days (
+        user TEXT NOT NULL,
+        date TEXT NOT NULL,
+        data TEXT NOT NULL,
+        PRIMARY KEY (user, date)
+    )
+""")
+if rows:
+    conn.executemany("""
+        INSERT INTO visits(user, date, hour, src, host, port, out, cnt, first_t, last_t)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user, date, hour, src, host, port, out) DO UPDATE SET
+            cnt = cnt + excluded.cnt,
+            first_t = CASE WHEN excluded.first_t != "" AND (first_t = "" OR excluded.first_t < first_t) THEN excluded.first_t ELSE first_t END,
+            last_t = CASE WHEN excluded.last_t > last_t THEN excluded.last_t ELSE last_t END
+    """, rows)
+if meta_rows:
+    conn.executemany("""
+        INSERT INTO daily_meta(user, date, filtered)
+        VALUES (?, ?, ?)
+        ON CONFLICT(user, date) DO UPDATE SET
+            filtered = filtered + excluded.filtered
+    """, meta_rows)
 conn.commit()
 conn.close()
 try:
@@ -3630,26 +3754,163 @@ except OSError:
 ' "$REPORT_DATA/reports.db" 2>/dev/null || true
 }
 
+report_db_export_json() { # user keep_days
+  local u=${1:?} keep=${2:-30}
+  [[ -s $REPORT_DATA/reports.db ]] && command -v python3 >/dev/null 2>&1 || { echo '[]'; return 0; }
+  python3 -c '
+import json, sqlite3, sys
+
+db_path, user, keep = sys.argv[1], sys.argv[2], int(sys.argv[3])
+conn = sqlite3.connect(db_path, timeout=10)
+tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=\"table\"").fetchall()}
+
+days = {}
+blocked_outs = {"block", "block-bt", "block-ads", "block-spy", "block-ipcheck"}
+
+def new_day(d):
+    return {
+        "date": d,
+        "total": 0,
+        "blocked": 0,
+        "filtered": 0,
+        "hours": [0] * 24,
+        "hosts": {},
+        "ports": {},
+        "out": {},
+        "src": {},
+        "hd": {},
+    }
+
+if "visits" in tables:
+    cur = conn.execute(
+        "SELECT date, hour, src, host, port, out, cnt, first_t, last_t FROM visits WHERE user = ?",
+        (user,),
+    )
+    for d, hr, src, host, port, out, cnt, ft, lt in cur:
+        day = days.get(d)
+        if day is None:
+            day = new_day(d)
+            days[d] = day
+        day["total"] += cnt
+        if out in blocked_outs:
+            day["blocked"] += cnt
+        if 0 <= hr < 24:
+            day["hours"][hr] += cnt
+        day["hosts"][host] = day["hosts"].get(host, 0) + cnt
+        day["ports"][port] = day["ports"].get(port, 0) + cnt
+        day["out"][out] = day["out"].get(out, 0) + cnt
+
+        so = day["src"].get(src)
+        if so is None:
+            so = {"n": 0, "first": ft, "last": lt, "hosts": {}}
+            day["src"][src] = so
+        so["n"] += cnt
+        if ft and (not so["first"] or ft < so["first"]):
+            so["first"] = ft
+        if lt > so["last"]:
+            so["last"] = lt
+        so["hosts"][host] = so["hosts"].get(host, 0) + cnt
+
+        ho = day["hd"].get(host)
+        if ho is None:
+            ho = {"f": ft, "l": lt, "h": {}, "s": {}}
+            day["hd"][host] = ho
+        if ft and (not ho["f"] or ft < ho["f"]):
+            ho["f"] = ft
+        if lt > ho["l"]:
+            ho["l"] = lt
+        hkey = str(hr)
+        ho["h"][hkey] = ho["h"].get(hkey, 0) + cnt
+        hs = ho["s"].get(src)
+        if hs is None:
+            hs = {"n": 0, "f": ft, "l": lt}
+            ho["s"][src] = hs
+        hs["n"] += cnt
+        if ft and (not hs["f"] or ft < hs["f"]):
+            hs["f"] = ft
+        if lt > hs["l"]:
+            hs["l"] = lt
+
+if "daily_meta" in tables:
+    for d, flt in conn.execute("SELECT date, filtered FROM daily_meta WHERE user = ?", (user,)):
+        day = days.get(d)
+        if day is not None:
+            day["filtered"] = flt
+
+for d, day in days.items():
+    top_hosts = dict(sorted(day["hosts"].items(), key=lambda kv: -kv[1])[:500])
+    day["hosts"] = top_hosts
+    day["hd"] = {h: v for h, v in day["hd"].items() if h in top_hosts}
+    for so in day["src"].values():
+        so["hosts"] = dict(sorted(so["hosts"].items(), key=lambda kv: -kv[1])[:25])
+
+if "legacy_days" in tables:
+    for d, raw in conn.execute("SELECT date, data FROM legacy_days WHERE user = ?", (user,)):
+        if d in days:
+            continue
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            continue
+        if isinstance(obj.get("hosts"), dict):
+            obj["hosts"] = dict(sorted(obj["hosts"].items(), key=lambda kv: -kv[1])[:500])
+        if isinstance(obj.get("src"), dict):
+            for so in obj["src"].values():
+                if isinstance(so, dict) and isinstance(so.get("hosts"), dict):
+                    so["hosts"] = dict(sorted(so["hosts"].items(), key=lambda kv: -kv[1])[:25])
+        days[d] = obj
+
+conn.close()
+res = [days[k] for k in sorted(days.keys())][-keep:]
+print(json.dumps(res, separators=(",", ":"), ensure_ascii=False))
+' "$REPORT_DATA/reports.db" "$u" "$keep" 2>/dev/null || echo '[]'
+}
+
 report_db_prune() { # cutoff_date
   local cutoff=${1:?}
   [[ -s $REPORT_DATA/reports.db ]] && command -v python3 >/dev/null 2>&1 || return 0
-  python3 - "$REPORT_DATA/reports.db" "$cutoff" <<'PY' 2>/dev/null || true
+  python3 -c '
 import sqlite3, sys
 conn = sqlite3.connect(sys.argv[1], timeout=10)
-conn.execute("DELETE FROM visits WHERE date < ?", (sys.argv[2],))
+tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=\"table\"").fetchall()}
+for t in ("visits", "daily_meta", "legacy_days"):
+    if t in tables:
+        conn.execute(f"DELETE FROM {t} WHERE date < ?", (sys.argv[2],))
 conn.commit()
 conn.close()
-PY
+' "$REPORT_DATA/reports.db" "$cutoff" 2>/dev/null || true
+}
+
+report_db_purge_user() { # user
+  local u=${1:?}
+  [[ -s $REPORT_DATA/reports.db ]] && command -v python3 >/dev/null 2>&1 || return 0
+  python3 -c '
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=10)
+tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=\"table\"").fetchall()}
+for t in ("visits", "daily_meta", "legacy_days"):
+    if t in tables:
+        conn.execute(f"DELETE FROM {t} WHERE user = ?", (sys.argv[2],))
+conn.commit()
+conn.close()
+' "$REPORT_DATA/reports.db" "$u" 2>/dev/null || true
 }
 
 report_noise_enabled() { [[ $(st '.reports.filter_noise // true') == true ]] && echo 1 || echo 0; }
 report_noise_extra() { jq -r '(.reports.noise_exclude // []) | join(",")' "$STATE"; }
 
-# report_ingest <файл журнала> [error.log] — добавляет разобранные записи в суточные файлы пользователей с включённым отчётом
+# report_ingest <файл журнала> [error.log] — добавляет разобранные записи в SQLite (или в суточные файлы, если нет python3)
 report_ingest() {
-  local rows u d f
+  local rows users_list u d f
   rows=$(report_parse "$(report_noise_enabled)" "$(report_noise_extra)" 1 "${2:-}" <"$1"); [[ -n $rows ]] || return 0
-  report_db_ingest <<<"$rows"
+  users_list=$(report_users); [[ -n $users_list ]] || return 0
+  rows=$(awk -F'\t' 'NR==FNR{u[$1]=1;next} ($1 in u)' <(printf '%s\n' "$users_list") - <<<"$rows")
+  [[ -n $rows ]] || return 0
+  if command -v python3 >/dev/null 2>&1; then
+    report_db_migrate_json
+    report_db_ingest <<<"$rows"
+    return 0
+  fi
   while read -r u; do
     [[ -n $u ]] || continue
     mkdir -p "$REPORT_DATA/$u"; chmod 700 "$REPORT_DATA" "$REPORT_DATA/$u"
@@ -3658,7 +3919,7 @@ report_ingest() {
       f="$REPORT_DATA/$u/${d//\//-}.json"; [[ -f $f ]] || echo '{}' >"$f"
       awk -F'\t' -v u="$u" -v d="$d" '$1 == u && $2 == d' <<<"$rows" | jq -Rn --slurpfile old "$f" "$REPORT_MERGE_JQ" >"$f.tmp" && mv "$f.tmp" "$f"
     done < <(awk -F'\t' -v u="$u" '$1 == u {print $2}' <<<"$rows" | sort -u)
-  done < <(report_users)
+  done <<<"$users_list"
 }
 
 report_keep_days() { st '.reports.keep_days // 30'; }
@@ -3687,7 +3948,10 @@ report_remove() { # имя [purge]
   t=$(jq -r --arg n "$u" '.users[] | select(.name == $n) | .report_token // empty' "$STATE" 2>/dev/null)
   [[ -n $t ]] && rm -rf "${REPORT_WEB:?}/${t:?}"
   rm -rf "${REPORT_WEB:?}/${u:?}"                     # папка по имени: так страницы лежали до 3.10
-  [[ ${2:-} == purge ]] && rm -rf "${REPORT_DATA:?}/${u:?}"
+  if [[ ${2:-} == purge ]]; then
+    rm -rf "${REPORT_DATA:?}/${u:?}"
+    report_db_purge_user "$u"
+  fi
   return 0
 }
 
@@ -3814,8 +4078,18 @@ JQ
 )
 
 report_data() { # имя -> JSON-массив суточных данных
-  local u=$1 files
-  mapfile -t files < <(ls "$REPORT_DATA/$u"/*.json 2>/dev/null | sort | tail -n "$(report_keep_days)")
+  local u=$1 files keep
+  keep=$(report_keep_days)
+  if command -v python3 >/dev/null 2>&1; then
+    report_db_migrate_json
+    if [[ -s $REPORT_DATA/reports.db ]]; then
+      report_db_export_json "$u" "$keep"
+    else
+      echo '[]'
+    fi
+    return 0
+  fi
+  mapfile -t files < <(ls "$REPORT_DATA/$u"/*.json 2>/dev/null | sort | tail -n "$keep")
   if [[ ${#files[@]} -gt 0 ]]; then
     cat "${files[@]}" | jq -s 'map(.hosts |= (to_entries | sort_by(-.value) | .[:150] | from_entries)
         | .src |= with_entries(.value.hosts |= (to_entries | sort_by(-.value) | .[:25] | from_entries)))'
@@ -3940,25 +4214,33 @@ cmd_report() {
       user_must "$u" >/dev/null
       [[ -n $q ]] || die "report find <имя> <домен|IP>"
       section "🔎 Поиск «$q» у $u"
-      if [[ -s $REPORT_DATA/reports.db ]] && command -v python3 >/dev/null 2>&1; then
-        python3 - "$REPORT_DATA/reports.db" "$u" "$q" <<'PY'
+      if command -v python3 >/dev/null 2>&1; then
+        report_db_migrate_json
+        if [[ -s $REPORT_DATA/reports.db ]]; then
+          python3 -c '
 import sqlite3, sys
 conn = sqlite3.connect(sys.argv[1], timeout=10)
-cur = conn.execute("""
-    SELECT date, printf('%02d', hour), first_t, last_t, src, host, out, cnt
-    FROM visits
-    WHERE user = ? AND (lower(host) LIKE ? OR src LIKE ?)
-    ORDER BY date DESC, hour DESC, cnt DESC
-    LIMIT 100
-""", (sys.argv[2], f"%{sys.argv[3].lower()}%", f"%{sys.argv[3]}%"))
-rows = cur.fetchall()
+tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type=\"table\"").fetchall()}
+rows = []
+if "visits" in tables:
+    cur = conn.execute("""
+        SELECT date, printf("%02d", hour), first_t, last_t, src, host, out, cnt
+        FROM visits
+        WHERE user = ? AND (lower(host) LIKE ? OR src LIKE ?)
+        ORDER BY date DESC, hour DESC, cnt DESC
+        LIMIT 100
+    """, (sys.argv[2], f"%{sys.argv[3].lower()}%", f"%{sys.argv[3]}%"))
+    rows = cur.fetchall()
 conn.close()
 if not rows:
     print("Совпадений в базе не найдено.")
 else:
     for d, hr, f, l, src, host, out, cnt in rows:
         print(f" {d} {hr}:xx  {f[:8]}–{l[:8]}  {src:<16}  {host}  [{out}]  ×{cnt}")
-PY
+' "$REPORT_DATA/reports.db" "$u" "$q"
+        else
+          echo "Данных нет."
+        fi
       else
         jq -rs --arg q "$q" '
           [.[] | .date as $d | (.src // {}) | to_entries[] | .key as $ip | .value as $v
@@ -7861,7 +8143,7 @@ bot_handle_update() { # json одного update
 cmd_bot_run() {
   need_state
   [[ -s $BOT_TOKEN_FILE ]] || die "Бот не настроен: autoxray bot setup"
-  local off resp upd poll=${AX_TG_POLL:-50}
+  local off resp upd poll=${AX_TG_POLL:-50} last_err="" last_err_ts=0 err="" ts=0
   off=$(cat "$AX_ETC/bot.offset" 2>/dev/null || echo 0)
   trap 'exit 0' TERM INT
   # Если файл autoxray заменили (self-update, ручная установка), бот выходит и systemd (Restart=always) запускает его заново:
@@ -7870,8 +8152,18 @@ cmd_bot_run() {
   echo "autoxray bot: запущен (long polling, администраторов: $(bot_admins | wc -l))"
   while true; do
     if [[ $(stat -c %Y "$me" 2>/dev/null || echo 0) != "$started" ]]; then echo "autoxray bot: скрипт обновлён, перезапуск"; exit 0; fi
-    resp=$(tg_call getUpdates "$(jq -nc --argjson o "$off" --argjson t "$poll" '{offset: $o, timeout: $t, allowed_updates: ["message", "callback_query"]}')") || { sleep 5; continue; }
-    jq -e '.ok == true' <<<"$resp" >/dev/null 2>&1 || { sleep 5; continue; }
+    resp=$(tg_call getUpdates "$(jq -nc --argjson o "$off" --argjson t "$poll" '{offset: $o, timeout: $t, allowed_updates: ["message", "callback_query"]}')" 2>/dev/null || true)
+    if ! jq -e '.ok == true' <<<"$resp" >/dev/null 2>&1; then
+      err=$(jq -r 'if .error_code then "\(.error_code): \(.description // "ошибка API")" else empty end' <<<"$resp" 2>/dev/null || true)
+      [[ -n $err ]] || err="ошибка сети или некорректный ответ Telegram API"
+      ts=$(now)
+      if [[ $err != "$last_err" ]] || (( ts - last_err_ts >= 300 )); then
+        echo "autoxray bot: ошибка getUpdates ($err)"
+        last_err=$err; last_err_ts=$ts
+      fi
+      sleep 5; continue
+    fi
+    last_err=""
     while IFS= read -r upd; do
       [[ -n $upd ]] || continue
       off=$(( $(jq -r '.update_id' <<<"$upd") + 1 ))
@@ -7951,7 +8243,19 @@ cmd_bot() {
       section "🤖 Telegram-бот"
       kv "🔌" "Состояние" "$(tick "$(st '.bot.enabled // false')") включён   служба: $(systemctl is-active autoxray-bot 2>/dev/null || echo "нет")"
       kv "👮" "Администраторы" "$(bot_admins | tr '\n' ' ')"
-      if [[ -s $BOT_TOKEN_FILE ]]; then kv "🆔" "Бот" "@$(tg_call getMe '{}' 10 | jq -r '.result.username // "нет связи с Telegram"')"; fi
+      if [[ -s $BOT_TOKEN_FILE ]]; then
+        local me_resp bot_lbl
+        me_resp=$(tg_call getMe '{}' 10 2>/dev/null || true)
+        if jq -e '.ok == true' <<<"$me_resp" >/dev/null 2>&1; then
+          bot_lbl="@$(jq -r '.result.username' <<<"$me_resp")"
+        elif jq -e '.error_code' <<<"$me_resp" >/dev/null 2>&1; then
+          bot_lbl="ошибка Telegram API ($(jq -r '"\(.error_code): \(.description // "")"' <<<"$me_resp"))"
+          [[ $(jq -r '.error_code' <<<"$me_resp") == 401 ]] && bot_lbl+=" — обновите токен через autoxray bot setup"
+        else
+          bot_lbl="нет связи с Telegram"
+        fi
+        kv "🆔" "Бот" "$bot_lbl"
+      fi
       echo -e " ${DIM}Настроить: autoxray bot setup. Администратор: bot add-admin <ID> (свой ID покажет команда /id в боте)${NC}" ;;
     on) [[ -s $BOT_TOKEN_FILE ]] || die "Сначала: autoxray bot setup"; st_edit '.bot.enabled = true'; bot_write_unit; svc daemon-reload; svc enable --now autoxray-bot; ok "✅ Бот включён" ;;
     off) st_edit '.bot.enabled = false'; svc disable --now autoxray-bot 2>/dev/null; ok "✅ Бот выключен" ;;
