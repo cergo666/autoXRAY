@@ -9,7 +9,7 @@ set -uo pipefail
 # bash >= 5.2: '&' в замене ${var//a/b} — спецсимвол; ссылки содержат '&'
 shopt -u patsub_replacement 2>/dev/null || true
 
-AX_VERSION="3.20.0"
+AX_VERSION="3.21.0"
 AX_REPO="cergo666/autoXRAY"
 XRAY_TESTED="v26.10.31"          # версия ядра, с которой этот релиз проверен тестами
 XRAY_RULES_MIN="v26.10.31"       # Freedom finalRules проверяет фактический адрес соединения
@@ -3473,7 +3473,7 @@ report_parse() {
   BEGIN {
     nport["53"] = 1; nport["853"] = 1; nport["5353"] = 1; nport["123"] = 1
     add_ip("1.1.1.1,1.0.0.1,1.1.1.2,1.0.0.2,1.1.1.3,1.0.0.3,8.8.8.8,8.8.4.4,9.9.9.9,149.112.112.112,77.88.8.8,77.88.8.1,94.140.14.14,94.140.15.15,208.67.222.222,208.67.220.220,185.222.222.222,2606:4700:4700::1111,2606:4700:4700::1001,2001:4860:4860::8888,2001:4860:4860::8844,2620:fe::fe,2620:fe::9,2a02:6b8::feed:0ff,2a10:50c0::ad1:ff,2a10:50c0::ad2:ff")
-    add_dom("dns.google,dns.google.com,dns64.dns.google,cloudflare-dns.com,one.one.one.one,dns.quad9.net,dns9.quad9.net,dns10.quad9.net,dns11.quad9.net,dns.adguard.com,dns.adguard-dns.com,dns-unfiltered.adguard.com,dns-family.adguard.com,dns.nextdns.io,doh.opendns.com,doh.cleanbrowsing.org,doh.mullvad.net,dns.mullvad.net,dns.yandex.ru,common.dot.dns.yandex.net,dns.comss.one,dns.alidns.com,doh.pub,dns.sb,doh.dns.sb,dns.controld.com,freedns.controld.com,doh.applied-privacy.net,connectivitycheck.gstatic.com,connectivitycheck.android.com,clients3.google.com,clients1.google.com,captive.apple.com,www.msftconnecttest.com,www.msftncsi.com,dns.msftncsi.com,detectportal.firefox.com,nmcheck.gnome.org,networkcheck.kde.org,network-test.debian.org,time.apple.com,time.windows.com,time.google.com,time.cloudflare.com,pool.ntp.org,ntp.org")
+    add_dom("dns.google,dns.google.com,dns64.dns.google,cloudflare-dns.com,one.one.one.one,dns.quad9.net,dns9.quad9.net,dns10.quad9.net,dns11.quad9.net,dns.adguard.com,dns.adguard-dns.com,dns-unfiltered.adguard.com,dns-family.adguard.com,dns.nextdns.io,doh.opendns.com,doh.cleanbrowsing.org,doh.mullvad.net,dns.mullvad.net,dns.yandex.ru,common.dot.dns.yandex.net,dns.comss.one,dns.alidns.com,doh.pub,dns.sb,doh.dns.sb,dns.controld.com,freedns.controld.com,doh.applied-privacy.net,connectivitycheck.gstatic.com,connectivitycheck.android.com,clients3.google.com,clients1.google.com,www.google.com,captive.apple.com,www.msftconnecttest.com,www.msftncsi.com,dns.msftncsi.com,detectportal.firefox.com,nmcheck.gnome.org,networkcheck.kde.org,network-test.debian.org,time.apple.com,time.windows.com,time.google.com,time.cloudflare.com,pool.ntp.org,ntp.org")
     if (extra != "") { add_ip(extra); add_dom(extra) }
   }
   has_err == 1 && FNR == NR {
@@ -3558,9 +3558,89 @@ REPORT_MERGE_JQ='
           | .src[$src].first = ([(.src[$src].first // $r[8]), $r[8]] | min)
           | .src[$src].last = ([(.src[$src].last // $r[9]), $r[9]] | max)
           | .src[$src].hosts[$host] += $c
+          | .hd[$host].f = ([(.hd[$host].f // $r[8]), $r[8]] | min)
+          | .hd[$host].l = ([(.hd[$host].l // $r[9]), $r[9]] | max)
+          | .hd[$host].h[$r[2]] += $c
+          | .hd[$host].s[$src].n += $c
+          | .hd[$host].s[$src].f = ([(.hd[$host].s[$src].f // $r[8]), $r[8]] | min)
+          | .hd[$host].s[$src].l = ([(.hd[$host].s[$src].l // $r[9]), $r[9]] | max)
         end)
   | (if (.hosts | length) > 4000 then .hosts |= (to_entries | sort_by(-.value) | .[:3000] | from_entries) else . end)
+  | (if ((.hd // {}) | length) > 2000 then
+       (.hosts | to_entries | sort_by(-.value) | .[:1500] | map(.key)) as $keep_h
+       | .hd |= with_entries(select(.key as $k | ($keep_h | index($k)) != null))
+     else . end)
   | .src |= with_entries(.value.hosts |= (if length > 300 then (to_entries | sort_by(-.value) | .[:200] | from_entries) else . end))'
+
+report_db_ingest() { # rows on stdin
+  command -v python3 >/dev/null 2>&1 || return 0
+  mkdir -p "$REPORT_DATA" 2>/dev/null || return 0
+  chmod 700 "$REPORT_DATA" 2>/dev/null || true
+  python3 -c '
+import os, sqlite3, sys
+
+db_path = sys.argv[1]
+rows = []
+for line in sys.stdin:
+    p = line.rstrip("\r\n").split("\t")
+    if len(p) < 10 or p[2] == "-1":
+        continue
+    try:
+        hr = int(p[2]); cnt = int(p[7])
+    except ValueError:
+        continue
+    rows.append((p[0], p[1].replace("/", "-"), hr, p[3], p[4], p[5], p[6], cnt, p[8], p[9]))
+
+if not rows:
+    sys.exit(0)
+
+conn = sqlite3.connect(db_path, timeout=10)
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("""
+    CREATE TABLE IF NOT EXISTS visits (
+        user TEXT NOT NULL,
+        date TEXT NOT NULL,
+        hour INTEGER NOT NULL,
+        src TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port TEXT NOT NULL,
+        out TEXT NOT NULL,
+        cnt INTEGER NOT NULL,
+        first_t TEXT NOT NULL,
+        last_t TEXT NOT NULL,
+        PRIMARY KEY (user, date, hour, src, host, port, out)
+    )
+""")
+conn.execute("CREATE INDEX IF NOT EXISTS idx_visits_ud ON visits(user, date)")
+conn.execute("CREATE INDEX IF NOT EXISTS idx_visits_uh ON visits(user, host)")
+conn.executemany("""
+    INSERT INTO visits(user, date, hour, src, host, port, out, cnt, first_t, last_t)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user, date, hour, src, host, port, out) DO UPDATE SET
+        cnt = cnt + excluded.cnt,
+        first_t = CASE WHEN excluded.first_t != "" AND (first_t = "" OR excluded.first_t < first_t) THEN excluded.first_t ELSE first_t END,
+        last_t = CASE WHEN excluded.last_t > last_t THEN excluded.last_t ELSE last_t END
+""", rows)
+conn.commit()
+conn.close()
+try:
+    os.chmod(db_path, 0o600)
+except OSError:
+    pass
+' "$REPORT_DATA/reports.db" 2>/dev/null || true
+}
+
+report_db_prune() { # cutoff_date
+  local cutoff=${1:?}
+  [[ -s $REPORT_DATA/reports.db ]] && command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$REPORT_DATA/reports.db" "$cutoff" <<'PY' 2>/dev/null || true
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=10)
+conn.execute("DELETE FROM visits WHERE date < ?", (sys.argv[2],))
+conn.commit()
+conn.close()
+PY
+}
 
 report_noise_enabled() { [[ $(st '.reports.filter_noise // true') == true ]] && echo 1 || echo 0; }
 report_noise_extra() { jq -r '(.reports.noise_exclude // []) | join(",")' "$STATE"; }
@@ -3569,6 +3649,7 @@ report_noise_extra() { jq -r '(.reports.noise_exclude // []) | join(",")' "$STAT
 report_ingest() {
   local rows u d f
   rows=$(report_parse "$(report_noise_enabled)" "$(report_noise_extra)" 1 "${2:-}" <"$1"); [[ -n $rows ]] || return 0
+  report_db_ingest <<<"$rows"
   while read -r u; do
     [[ -n $u ]] || continue
     mkdir -p "$REPORT_DATA/$u"; chmod 700 "$REPORT_DATA" "$REPORT_DATA/$u"
@@ -3588,6 +3669,7 @@ report_prune() {
     [[ -e $f ]] || continue
     d=$(basename "$f" .json); [[ $d < $cutoff ]] && rm -f "$f"
   done
+  report_db_prune "$cutoff"
   return 0
 }
 
@@ -3853,7 +3935,39 @@ cmd_report() {
           st_edit --arg v "$val" '.reports.noise_exclude = ((.reports.noise_exclude // []) - [$v])'; ok "✅ Удалено из исключений отчётов: $val" ;;
         *) die "report exclude list|add <домен|IP>|del <домен|IP>" ;;
       esac ;;
-    *) die "report: list | build [имя] | summary <имя> | url [имя] | purge <имя> | keep <дней> | icons on|off | noise on|off|status | exclude list|add|del" ;;
+    find)
+      u=${1:-}; local q=${2:-}
+      user_must "$u" >/dev/null
+      [[ -n $q ]] || die "report find <имя> <домен|IP>"
+      section "🔎 Поиск «$q» у $u"
+      if [[ -s $REPORT_DATA/reports.db ]] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$REPORT_DATA/reports.db" "$u" "$q" <<'PY'
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1], timeout=10)
+cur = conn.execute("""
+    SELECT date, printf('%02d', hour), first_t, last_t, src, host, out, cnt
+    FROM visits
+    WHERE user = ? AND (lower(host) LIKE ? OR src LIKE ?)
+    ORDER BY date DESC, hour DESC, cnt DESC
+    LIMIT 100
+""", (sys.argv[2], f"%{sys.argv[3].lower()}%", f"%{sys.argv[3]}%"))
+rows = cur.fetchall()
+conn.close()
+if not rows:
+    print("Совпадений в базе не найдено.")
+else:
+    for d, hr, f, l, src, host, out, cnt in rows:
+        print(f" {d} {hr}:xx  {f[:8]}–{l[:8]}  {src:<16}  {host}  [{out}]  ×{cnt}")
+PY
+      else
+        jq -rs --arg q "$q" '
+          [.[] | .date as $d | (.src // {}) | to_entries[] | .key as $ip | .value as $v
+           | ($v.hosts // {}) | to_entries[] | select(.key | ascii_downcase | contains($q | ascii_downcase))
+           | " \($d)  \($v.first[:8])–\($v.last[:8])  \($ip)  \(.key)  ×\(.value)"]
+          | if length == 0 then "Совпадений не найдено." else .[:50][] end
+        ' "$REPORT_DATA/$u"/*.json 2>/dev/null || echo "Данных нет."
+      fi ;;
+    *) die "report: list | build [имя] | summary <имя> | find <имя> <домен> | url [имя] | purge <имя> | keep <дней> | icons on|off | noise on|off|status | exclude list|add|del" ;;
   esac
 }
 

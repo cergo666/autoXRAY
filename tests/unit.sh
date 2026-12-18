@@ -156,8 +156,17 @@ rp_empty=$(mktemp)
 echo '{}' >"$rp_empty"
 rp_json=$(jq -Rn --slurpfile old "$rp_empty" "$REPORT_MERGE_JQ" <<<"$rp_flt")
 rm -f "$rp_empty"
-jq -e '.total == 2 and .blocked == 1 and .filtered == 8 and .out["block-bt"] == 1' <<<"$rp_json" >/dev/null \
-  && ok_test "REPORT_MERGE_JQ: total=2, blocked=1 (block-bt), filtered=8" || fail_test "REPORT_MERGE_JQ: $rp_json"
+jq -e '.total == 2 and .blocked == 1 and .filtered == 8 and .out["block-bt"] == 1 and .hd["example.com"].f == "10:00:08.0" and .hd["example.com"].h["10"] == 1 and .hd["example.com"].s["10.0.0.1"].n == 1' <<<"$rp_json" >/dev/null \
+  && ok_test "REPORT_MERGE_JQ: total=2, blocked=1 (block-bt), filtered=8, hd" || fail_test "REPORT_MERGE_JQ: $rp_json"
+rp_gg=$(report_parse 1 "" 1 <<<'2026/12/18 10:00:00.0 from 10.0.0.1:1111 accepted tcp:www.google.com:443 [in >> direct] email: u1')
+[[ $rp_gg != *"www.google.com"* && $rp_gg == *$'\t'"-1"$'\t\t\t\t\t'"1"$'\t\t'* ]] \
+  && ok_test "report_parse: www.google.com отфильтрован по умолчанию" || fail_test "www.google.com filter: $rp_gg"
+rp_dbdir=$(mktemp -d)
+REPORT_DATA="$rp_dbdir"
+report_db_ingest <<<"$rp_flt"
+rp_db_cnt=$(python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); print(c.execute("SELECT SUM(cnt) FROM visits WHERE host=\"example.com\"").fetchone()[0])' "$REPORT_DATA/reports.db")
+[[ $rp_db_cnt == "1" ]] && ok_test "report_db_ingest: запись в SQLite reports.db" || fail_test "report_db_ingest: $rp_db_cnt"
+rm -rf "$rp_dbdir"
 
 rp_err=$(mktemp)
 cat >"$rp_err" <<'ERR'

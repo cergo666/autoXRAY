@@ -64,6 +64,12 @@ label.sw{font-size:12px;color:var(--muted);display:flex;gap:6px;align-items:cent
 .more-wrap{margin-top:10px;text-align:center}
 .more-btn{appearance:none;background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:9px;padding:6px 14px;font:inherit;font-size:12.5px;font-weight:600;cursor:pointer}
 .more-btn:hover{border-color:var(--accent)}
+.hsearch{background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:4px 10px;font:inherit;font-size:12.5px;min-width:170px}
+.hsearch::placeholder{color:var(--muted)}
+.row.click{cursor:pointer;border-radius:8px;padding:6px;margin:0 -6px}.row.click:hover{background:var(--card2)}.row.sel{background:rgba(76,194,255,.12)}
+.hfilter{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;background:rgba(76,194,255,.1);border:1px solid rgba(76,194,255,.35);border-radius:10px;padding:8px 12px;margin-bottom:10px;font-size:12.5px}
+.hfilter button{appearance:none;background:var(--card2);color:var(--text);border:1px solid var(--line);border-radius:7px;padding:3px 9px;font:inherit;font-size:12px;cursor:pointer}
+.hfilter button:hover{border-color:var(--accent)}
 footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
 </style>
 </head>
@@ -87,7 +93,7 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
   <section class="card"><h2>По часам <span class="muted" id="hoursNote"></span></h2><div class="hours" id="hours">{{S_HOURS}}</div><div class="axis" id="axis">{{S_AXIS}}</div></section>
 
   <div class="two">
-    <section class="card"><h2>Куда ходил <span class="sws"><label class="sw"><input type="checkbox" id="group"> по доменам</label><label class="sw"><input type="checkbox" id="onlyDom"> только домены</label></span></h2><div id="hosts">{{S_HOSTS}}</div><div class="more-wrap"><button class="more-btn" id="hostsMore" style="display:none"></button></div></section>
+    <section class="card"><h2>Куда ходил <span class="sws"><input class="hsearch" id="hostQ" type="search" placeholder="Поиск домена или IP..."><label class="sw"><input type="checkbox" id="group"> по доменам</label><label class="sw"><input type="checkbox" id="onlyDom"> только домены</label></span></h2><div class="hfilter" id="hostFilter" style="display:none"></div><div id="hosts">{{S_HOSTS}}</div><div class="more-wrap"><button class="more-btn" id="hostsMore" style="display:none"></button></div></section>
     <section class="card"><h2>С каких IP <span class="muted">нажмите, чтобы раскрыть</span></h2><div id="srcs">{{S_SRCS}}</div></section>
   </div>
 
@@ -110,7 +116,7 @@ var ICONS = {{ICONS}};    // иконки сайтов подгружает бр
 (function(){
   var $=function(i){return document.getElementById(i)};
   var days=DATA.slice().sort(function(a,b){return a.date<b.date?-1:1});
-  var sel=days.length?days[days.length-1].date:null, range=1, showAllHosts=false;
+  var sel=days.length?days[days.length-1].date:null, range=1, showAllHosts=false, hostQ="", selHost=null;
   function esc(s){return String(s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
   function fmt(n){return (n||0).toLocaleString("ru-RU")}
   function isIP(h){return /^[0-9.]+$/.test(h)||h.indexOf(":")>=0}
@@ -144,38 +150,89 @@ var ICONS = {{ICONS}};    // иконки сайтов подгружает бр
     return r;
   }
   function top(map,n){return Object.keys(map).map(function(k){return [k,map[k]]}).sort(function(a,b){return b[1]-a[1]}).slice(0,n)}
-  function rows(el,list,total,fmtName){
+  function rows(el,list,total,fmtName,clickable){
     if(!list.length){el.innerHTML='<div class="empty">Нет данных</div>';return}
     var max=list[0][1]||1;
     el.innerHTML=list.map(function(x){
       var p=total?Math.round(x[1]*1000/total)/10:0;
-      return '<div class="row"><div class="name">'+(fmtName?fmtName(x[0]):esc(x[0]))+'</div><div class="val">'+fmt(x[1])+' · '+p+'%</div><div class="track"><i style="width:'+(x[1]*100/max)+'%"></i></div></div>'}).join("");
+      var cls=clickable?("row click"+(selHost===x[0]?" sel":"")):"row";
+      var attr=clickable?(' data-host="'+esc(x[0])+'"'):"";
+      return '<div class="'+cls+'"'+attr+'><div class="name">'+(fmtName?fmtName(x[0]):esc(x[0]))+'</div><div class="val">'+fmt(x[1])+' · '+p+'%</div><div class="track"><i style="width:'+(x[1]*100/max)+'%"></i></div></div>'}).join("");
+  }
+  function hostDetail(list,target,grouped){
+    var tot=0, f="", l="", hrs=new Array(24).fill(0), srcs={};
+    function match(h){return grouped?(root(h)===target):(h===target)}
+    list.forEach(function(d){
+      var hd=d.hd||{};
+      Object.keys(hd).forEach(function(h){
+        if(!match(h))return;
+        var o=hd[h];
+        if(o.f&&(!f||o.f<f))f=o.f;
+        if(o.l&&o.l>l)l=o.l;
+        Object.keys(o.h||{}).forEach(function(hr){var hi=+hr;if(hi>=0&&hi<24)hrs[hi]+=o.h[hr]});
+        Object.keys(o.s||{}).forEach(function(ip){
+          var so=o.s[ip], t=srcs[ip]||(srcs[ip]={n:0,f:so.f||"",l:so.l||""});
+          t.n+=so.n||0;
+          if(so.f&&(!t.f||so.f<t.f))t.f=so.f;
+          if(so.l&&so.l>t.l)t.l=so.l;
+        });
+      });
+      Object.keys(d.hosts||{}).forEach(function(h){if(match(h))tot+=d.hosts[h]});
+      Object.keys(d.src||{}).forEach(function(ip){
+        var s=d.src[ip];
+        Object.keys(s.hosts||{}).forEach(function(h){
+          if(!match(h))return;
+          if(!srcs[ip])srcs[ip]={n:0,f:s.first||"",l:s.last||""};
+          if(!hd[h]){srcs[ip].n+=s.hosts[h]}
+        });
+      });
+    });
+    return {tot:tot,f:f,l:l,hours:hrs,srcs:srcs};
   }
   function render(){
-    var list=pick(),r=agg(list);
+    var list=pick(),r=agg(list),grouped=$("group").checked;
     $("day").value=sel;
     document.querySelectorAll(".chip").forEach(function(c){c.classList.toggle("on",+c.dataset.range===range)});
     var hostN=Object.keys(r.hosts).length,srcN=Object.keys(r.src).length;
     $("kpi").innerHTML=[["Подключений",fmt(r.total)],["Адресов назначения",fmt(hostN)],["IP клиента",fmt(srcN)],["Заблокировано",fmt(r.blocked)]].map(function(k){return '<div class="kpi"><b>'+k[1]+'</b><span>'+k[0]+'</span></div>'}).join("");
-    var mx=Math.max.apply(null,r.hours.concat([1]));
-    $("hours").innerHTML=r.hours.map(function(v,h){return '<i title="'+h+':00, '+fmt(v)+'" style="height:'+Math.max(2,v*100/mx)+'%"></i>'}).join("");
-    $("axis").innerHTML=r.hours.map(function(v,h){return '<span>'+(h%3===0?h:"")+'</span>'}).join("");
-    $("hoursNote").textContent=range===1?sel:list[0].date+" … "+list[list.length-1].date;
+    var det=selHost?hostDetail(list,selHost,grouped):null;
+    var hArr=(det&&det.hours.some(function(v){return v>0}))?det.hours:r.hours;
+    var mx=Math.max.apply(null,hArr.concat([1]));
+    $("hours").innerHTML=hArr.map(function(v,h){return '<i title="'+h+':00, '+fmt(v)+'" style="height:'+Math.max(2,v*100/mx)+'%"></i>'}).join("");
+    $("axis").innerHTML=hArr.map(function(v,h){return '<span>'+(h%3===0?h:"")+'</span>'}).join("");
+    $("hoursNote").textContent=(range===1?sel:list[0].date+" … "+list[list.length-1].date)+(selHost?" · "+selHost:"");
     var hm=r.hosts;
-    if($("group").checked){hm={};Object.keys(r.hosts).forEach(function(h){add(hm,root(h),r.hosts[h])})}
+    if(grouped){hm={};Object.keys(r.hosts).forEach(function(h){add(hm,root(h),r.hosts[h])})}
     if($("onlyDom").checked){var fd={};Object.keys(hm).forEach(function(h){if(!isIP(h))fd[h]=hm[h]});hm=fd}
+    var hq=hostQ.trim().toLowerCase();
+    if(hq){var fh={};Object.keys(hm).forEach(function(h){if(h.toLowerCase().indexOf(hq)>=0)fh[h]=hm[h]});hm=fh}
     var allHosts=top(hm,Object.keys(hm).length);
-    rows($("hosts"),showAllHosts?allHosts:allHosts.slice(0,20),r.total,nameHtml);
+    rows($("hosts"),showAllHosts?allHosts:allHosts.slice(0,50),r.total,nameHtml,true);
     var mb=$("hostsMore");
-    if(allHosts.length>20){
+    if(allHosts.length>50){
       mb.style.display="inline-block";
-      mb.textContent=showAllHosts?"Свернуть (топ 20)":"Показать все ("+fmt(allHosts.length)+")";
+      mb.textContent=showAllHosts?"Свернуть (топ 50)":"Показать все ("+fmt(allHosts.length)+")";
     }else{mb.style.display="none"}
-    var s=top(Object.keys(r.src).reduce(function(m,k){m[k]=r.src[k].n;return m},{}),12);
-    $("srcs").innerHTML=s.length?s.map(function(x){
-      var d=r.src[x[0]],p=r.total?Math.round(x[1]*1000/r.total)/10:0;
-      var sub=top(d.hosts,8).map(function(h){return '<div><span>'+esc(h[0])+'</span><span>'+fmt(h[1])+'</span></div>'}).join("");
-      return '<details><summary><span>📱 '+esc(x[0])+small(x[0])+'</span><span class="muted">'+fmt(x[1])+' · '+p+'%</span></summary><div class="sub"><div><span>Активность</span><span>'+esc(d.first)+' – '+esc(d.last)+'</span></div>'+sub+'</div></details>'}).join(""):'<div class="empty">Нет данных</div>';
+    var hf=$("hostFilter");
+    if(selHost&&det){
+      var tspan=(det.f||det.l)?(" · время: "+esc(det.f.slice(0,8))+"–"+esc(det.l.slice(0,8))):"";
+      hf.style.display="flex";
+      hf.innerHTML='<span>Фильтр: <b>'+esc(selHost)+'</b> ('+fmt(det.tot)+')'+tspan+'</span><button id="clearHost">× Сбросить</button>';
+      $("clearHost").onclick=function(){selHost=null;render()};
+      var sList=Object.keys(det.srcs).map(function(ip){return [ip,det.srcs[ip].n]}).sort(function(a,b){return b[1]-a[1]});
+      $("srcs").innerHTML=sList.length?sList.map(function(x){
+        var d=det.srcs[x[0]],p=det.tot?Math.round(x[1]*1000/det.tot)/10:0;
+        var span=(d.f||d.l)?(esc(d.f.slice(0,8))+" – "+esc(d.l.slice(0,8))):"—";
+        return '<details open><summary><span>📱 '+esc(x[0])+small(x[0])+'</span><span class="muted">'+fmt(x[1])+' · '+p+'%</span></summary><div class="sub"><div><span>Обращения к '+esc(selHost)+'</span><span>'+span+'</span></div></div></details>';
+      }).join(""):'<div class="empty">Нет данных по IP для '+esc(selHost)+'</div>';
+    }else{
+      hf.style.display="none";hf.innerHTML="";
+      var s=top(Object.keys(r.src).reduce(function(m,k){m[k]=r.src[k].n;return m},{}),12);
+      $("srcs").innerHTML=s.length?s.map(function(x){
+        var d=r.src[x[0]],p=r.total?Math.round(x[1]*1000/r.total)/10:0;
+        var sub=top(d.hosts,8).map(function(h){return '<div><span>'+esc(h[0])+'</span><span>'+fmt(h[1])+'</span></div>'}).join("");
+        return '<details><summary><span>📱 '+esc(x[0])+small(x[0])+'</span><span class="muted">'+fmt(x[1])+' · '+p+'%</span></summary><div class="sub"><div><span>Активность</span><span>'+esc(d.first)+' – '+esc(d.last)+'</span></div>'+sub+'</div></details>'}).join(""):'<div class="empty">Нет данных</div>';
+    }
     rows($("ports"),top(r.ports,8),r.total);
     var cols={direct:"var(--accent)","ax-policy-direct":"var(--accent)",warp:"var(--accent2)",block:"var(--bad)","block-bt":"#ff6b6b","block-ads":"#ff9f43","block-spy":"#c56cf0","block-ipcheck":"#feca57"},tot=0;Object.keys(r.out).forEach(function(k){tot+=r.out[k]});
     $("stack").innerHTML=Object.keys(r.out).map(function(k){return '<i style="width:'+(tot?r.out[k]*100/tot:0)+'%;background:'+(cols[k]||"var(--warn)")+'"></i>'}).join("");
@@ -189,13 +246,15 @@ var ICONS = {{ICONS}};    // иконки сайтов подгружает бр
   }
   $("day").innerHTML=days.slice().reverse().map(function(d){return '<option>'+d.date+'</option>'}).join("")||'<option>нет данных</option>';
   $("day").onchange=function(){sel=this.value;render()};
-  $("group").onchange=render;
+  $("group").onchange=function(){selHost=null;render()};
   $("onlyDom").onchange=function(){showAllHosts=false;render()};
+  $("hostQ").oninput=function(){hostQ=this.value;showAllHosts=false;render()};
   $("hostsMore").onclick=function(){showAllHosts=!showAllHosts;render()};
   document.addEventListener("click",function(e){
-    var c=e.target.closest(".chip"),d=e.target.closest("[data-d]");
+    var c=e.target.closest(".chip"),d=e.target.closest("[data-d]"),h=e.target.closest("[data-host]");
     if(c){range=+c.dataset.range;render()}
     if(d){sel=d.dataset.d;render();window.scrollTo({top:0,behavior:"smooth"})}
+    if(h){var hn=h.dataset.host;selHost=(selHost===hn)?null:hn;render()}
   });
   render();
   var sn=$("snote");if(sn)sn.parentNode.removeChild(sn);
