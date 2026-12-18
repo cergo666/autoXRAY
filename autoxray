@@ -8008,6 +8008,7 @@ cmd_render() {
   f2b_sync_web_jails || true
   [[ -n $(st '.fail2ban.report_token // empty' 2>/dev/null || true) ]] && { f2b_report_build || true; }
   [[ -n $(st '.dashboard.token // empty' 2>/dev/null || true) ]] && { dash_build || true; }
+  [[ -n $(report_users 2>/dev/null || true) ]] && { report_build_all || true; }
   return "$rc"
 }
 
