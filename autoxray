@@ -3779,6 +3779,7 @@ def new_day(d):
         "out": {},
         "src": {},
         "hd": {},
+        "hs": {},
     }
 
 if "visits" in tables:
@@ -3831,6 +3832,17 @@ if "visits" in tables:
         if lt > hs["l"]:
             hs["l"] = lt
 
+        hsrc = day["hs"].setdefault(hkey, {})
+        hsi = hsrc.get(src)
+        if hsi is None:
+            hsi = {"n": 0, "f": ft, "l": lt}
+            hsrc[src] = hsi
+        hsi["n"] += cnt
+        if ft and (not hsi["f"] or ft < hsi["f"]):
+            hsi["f"] = ft
+        if lt > hsi["l"]:
+            hsi["l"] = lt
+
 if "daily_meta" in tables:
     for d, flt in conn.execute("SELECT date, filtered FROM daily_meta WHERE user = ?", (user,)):
         day = days.get(d)
@@ -3838,11 +3850,11 @@ if "daily_meta" in tables:
             day["filtered"] = flt
 
 for d, day in days.items():
-    top_hosts = dict(sorted(day["hosts"].items(), key=lambda kv: -kv[1])[:500])
+    top_hosts = dict(sorted(day["hosts"].items(), key=lambda kv: -kv[1]))
     day["hosts"] = top_hosts
     day["hd"] = {h: v for h, v in day["hd"].items() if h in top_hosts}
     for so in day["src"].values():
-        so["hosts"] = dict(sorted(so["hosts"].items(), key=lambda kv: -kv[1])[:25])
+        so["hosts"] = dict(sorted(so["hosts"].items(), key=lambda kv: -kv[1]))
 
 if "legacy_days" in tables:
     for d, raw in conn.execute("SELECT date, data FROM legacy_days WHERE user = ?", (user,)):
@@ -3853,11 +3865,11 @@ if "legacy_days" in tables:
         except Exception:
             continue
         if isinstance(obj.get("hosts"), dict):
-            obj["hosts"] = dict(sorted(obj["hosts"].items(), key=lambda kv: -kv[1])[:500])
+            obj["hosts"] = dict(sorted(obj["hosts"].items(), key=lambda kv: -kv[1]))
         if isinstance(obj.get("src"), dict):
             for so in obj["src"].values():
                 if isinstance(so, dict) and isinstance(so.get("hosts"), dict):
-                    so["hosts"] = dict(sorted(so["hosts"].items(), key=lambda kv: -kv[1])[:25])
+                    so["hosts"] = dict(sorted(so["hosts"].items(), key=lambda kv: -kv[1]))
         days[d] = obj
 
 conn.close()
@@ -4091,8 +4103,8 @@ report_data() { # имя -> JSON-массив суточных данных
   fi
   mapfile -t files < <(ls "$REPORT_DATA/$u"/*.json 2>/dev/null | sort | tail -n "$keep")
   if [[ ${#files[@]} -gt 0 ]]; then
-    cat "${files[@]}" | jq -s 'map(.hosts |= (to_entries | sort_by(-.value) | .[:150] | from_entries)
-        | .src |= with_entries(.value.hosts |= (to_entries | sort_by(-.value) | .[:25] | from_entries)))'
+    cat "${files[@]}" | jq -s 'map(.hosts |= (to_entries | sort_by(-.value) | from_entries)
+        | .src |= with_entries(.value.hosts |= (to_entries | sort_by(-.value) | from_entries)))'
   else echo '[]'; fi
 }
 

@@ -186,7 +186,7 @@ rp_u2_cnt=$(python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); pri
 [[ $rp_u2_cnt == "0" ]] && ok_test "report_ingest: пропускает пользователей с выключенным отчётом" || fail_test "report_ingest u2=$rp_u2_cnt"
 
 rp_exp=$(report_data u1)
-jq -e 'length == 1 and .[0].total == 2 and .[0].blocked == 1 and .[0].filtered == 8 and (.[0].hours | length == 24) and .[0].hosts["example.com"] == 1 and .[0].hd["example.com"].s["10.0.0.1"].n == 1' <<<"$rp_exp" >/dev/null \
+jq -e 'length == 1 and .[0].total == 2 and .[0].blocked == 1 and .[0].filtered == 8 and (.[0].hours | length == 24) and .[0].hosts["example.com"] == 1 and .[0].hd["example.com"].s["10.0.0.1"].n == 1 and .[0].hs["10"]["10.0.0.1"].n == 1' <<<"$rp_exp" >/dev/null \
   && ok_test "report_data: экспорт дня из SQLite в формате report.html" || fail_test "report_data export: $rp_exp"
 
 # Миграция legacy JSON: старый день -> legacy_days; день уже в visits -> не дублируется
