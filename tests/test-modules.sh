@@ -43,7 +43,7 @@ for id in ai-guardian ai-assistant; do
   [[ $(cmd_modules actions "$id") == none ]]
   if (cmd_modules install "$id" --yes) 2>/dev/null; then exit 1; fi
 done
-[[ $(cmd_modules actions telegram-proxy) == $'update\nprovision' ]]
+[[ $(cmd_modules actions telegram-proxy) == $'update\nprovision\nenable\ndisable' ]]
 if (cmd_modules install telegram-proxy --yes) 2>/dev/null; then exit 1; fi
 [[ $(cmd_modules health telegram-proxy) == 'telegram-proxy: unknown' ]]
 [[ $(cmd_modules health telegram-bot) == 'telegram-bot: unknown' ]]

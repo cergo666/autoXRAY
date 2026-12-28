@@ -5850,6 +5850,7 @@ module_status() {
     telegram-proxy)
       value=$(st '.telegram.enabled // false') || return 1
       if [[ $value == true ]]; then printf '%s\n' configured_enabled
+      elif jq -e '.telegram.paused_link | strings | startswith("tg://webproxy?")' "$STATE" >/dev/null; then printf '%s\n' configured_disabled
       else printf '%s\n' not_enabled; fi ;;
     fail2ban)
       if ! command -v fail2ban-client >/dev/null 2>&1; then printf '%s\n' not_installed
@@ -5884,7 +5885,7 @@ module_health() {
 module_actions() {
   case ${1:-} in
     fail2ban) printf '%s\n' install ;;
-    telegram-proxy) printf '%s\n' update provision ;;
+    telegram-proxy) printf '%s\n' update provision enable disable ;;
     telegram-bot) printf '%s\n' enable disable provision ;;
     ai-guardian|ai-assistant) printf '%s\n' none ;;
     *) return 2 ;;
@@ -5945,11 +5946,48 @@ module_bot_set_enabled() {
   ok '✅ Состояние Telegram-бота изменено.'
 }
 
+# Caller holds the maintenance and state locks. Never regenerate a paused secret.
+module_proxy_services() {
+  local unit actual
+  for unit in telemt tproxy-server; do
+    actual=$(systemctl show --property=ActiveState --value "$unit") || return 1
+    [[ $actual == "$1" ]] || return 1
+  done
+}
+
+module_proxy_switch() {
+  local action=$1 undo filter restore before after expected
+  case $action in
+    disable)
+      expected=configured_enabled; undo=enable; before=active; after=inactive
+      filter='.telegram |= (.paused_link=.link | .link="" | .enabled=false)'
+      restore='.telegram |= (.link=.paused_link | del(.paused_link) | .enabled=true)' ;;
+    enable)
+      expected=configured_disabled; undo=disable; before=inactive; after=active
+      restore='.telegram |= (.paused_link=.link | .link="" | .enabled=false)'
+      filter='.telegram |= (.link=.paused_link | del(.paused_link) | .enabled=true)' ;;
+    *) return 1 ;;
+  esac
+  [[ $(module_status telegram-proxy) == "$expected" ]] || return 1
+  jq -e '(.telegram | if .enabled then .link else .paused_link end) | startswith("tg://webproxy?")' "$STATE" >/dev/null || return 1
+  module_proxy_services "$before" || return 1
+  # The configuration edit is atomic. Revert it and try to restore services on failure.
+  st_edit "$filter" || return 1
+  if systemctl "$action" --now telemt tproxy-server && module_proxy_services "$after" && (render_all); then
+    return 0
+  fi
+  st_edit "$restore" || return 1
+  systemctl "$undo" --now telemt tproxy-server || warn 'Проверьте службы прокси.'
+  (render_all) || warn 'Проверьте autoxray render.'
+  return 1
+}
+
 module_toggle() {
   need_root
   [[ $DRY != 1 && $EUID -eq 0 ]] || die 'Изменение состояния модулей требует root и отключённого AX_DRY.'
   need_state
   case "${1:-}/${2:-}" in
+    telegram-proxy/enable|telegram-proxy/disable) locked module_proxy_switch "$2" ;;
     telegram-bot/enable) module_bot_set_enabled true ;;
     telegram-bot/disable) module_bot_set_enabled false ;;
     *) die 'Изменение состояния этого модуля не поддерживается.' ;;
@@ -5976,6 +6014,10 @@ module_bootstrap() {
 module_proxy_provision() { (
   local DOMAIN WEB_PATH socksUser socksPasw MTProto="" status
   status=$(module_status telegram-proxy) || return 1
+  if [[ $status == configured_disabled ]]; then
+    warn 'Прокси приостановлен. Используйте autoxray modules enable telegram-proxy --yes.'
+    return 1
+  fi
   if [[ $status == configured_enabled ]]; then
     [[ $(module_health telegram-proxy) == active ]] || { warn 'Telegram-прокси настроен, но службы недоступны; проверьте их перед повторной установкой.'; return 1; }
     ok 'Telegram-прокси уже настроен; существующая ссылка сохранена.'
@@ -6056,19 +6098,217 @@ cmd_modules() {
       with_update_lock module_provision "$2" ;;
     enable|disable)
       [[ $# == 3 && ${3:-} == --yes ]] || die "Использование: autoxray modules $1 ID --yes"
-      [[ $2 == telegram-bot ]] || die 'Изменение состояния этого модуля не поддерживается.'
+      [[ $2 == telegram-bot || $2 == telegram-proxy ]] || die 'Изменение состояния этого модуля не поддерживается.'
       [[ $DRY != 1 && $EUID -eq 0 ]] || die 'Изменение состояния модулей требует root и отключённого AX_DRY.'
       with_update_lock module_toggle "$2" "$1" ;;
     *) die 'Использование: autoxray modules [list|status ID|health ID|actions ID|install ID --yes|update ID --yes|provision ID --yes|enable ID --yes|disable ID --yes]' ;;
   esac
 }
 
-bot_modules_show() {
-  local chat=$1
-  bot_update_admin "$chat" || return 0
-  bot_do cmd_modules list
-  tg_send "$chat" "$(printf '%s' "$BOT_OUT" | tg_pre)" "$BOT_MAIN_KB"
+# Remote operations are opt-in. The CLI registry alone never grants bot access.
+MODULE_CONFIRM_DIR=/run/autoxray-module-confirm
+
+module_title() {
+  case $1 in
+    telegram-bot) echo 'Telegram Bot' ;;
+    telegram-proxy) echo 'Telegram Proxy' ;;
+    fail2ban) echo 'Fail2ban SSH' ;;
+    ai-guardian) echo 'AI Guardian' ;;
+    ai-assistant) echo 'AI Assistant' ;;
+    *) return 1 ;;
+  esac
 }
+
+module_label() {
+  case $1 in
+    configured_enabled) echo 'включён' ;;
+    configured_disabled) echo 'выключен' ;;
+    not_configured) echo 'не настроен' ;;
+    not_enabled) echo 'не включён' ;;
+    not_installed) echo 'не установлен' ;;
+    sshd_unavailable) echo 'jail sshd недоступен' ;;
+    active) echo 'работает' ;;
+    not_active) echo 'не работает или недоступен' ;;
+    unavailable) echo 'недоступен' ;;
+    *) echo 'нет данных' ;;
+  esac
+}
+
+module_remote_actions() {
+  local id=$1 status health
+  status=$(module_status "$id") || return 1
+  case "$id/$status" in
+    fail2ban/not_installed) echo install ;;
+    telegram-proxy/not_enabled)
+      # Do not silently overwrite an unmanaged or partially installed proxy.
+      local path
+      for path in /etc/telemt /etc/tproxy-server /usr/local/bin/{telemt,tproxy-server} /etc/systemd/system/{telemt,tproxy-server}.service; do
+        [[ ! -e $path && ! -L $path ]] || return 0
+      done
+      if [[ $DRY != 1 ]]; then
+        local unit
+        for unit in telemt tproxy-server; do
+          [[ $(systemctl show --property=LoadState --value "$unit" 2>/dev/null) == not-found ]] || return 0
+        done
+      fi
+      echo provision ;;
+    telegram-proxy/configured_enabled)
+      health=$(module_health "$id") || return 1
+      if [[ $health == active ]]; then printf '%s\n' update disable; fi ;;
+    telegram-proxy/configured_disabled)
+      if [[ $DRY != 1 ]] && module_proxy_services inactive; then echo enable; fi ;;
+  esac
+}
+
+module_operation_name() {
+  case "$1/$2" in
+    fail2ban/install) echo 'Установить защиту SSH' ;;
+    telegram-proxy/provision) echo 'Установить прокси' ;;
+    telegram-proxy/update) echo 'Обновить прокси' ;;
+    telegram-proxy/enable) echo 'Включить прокси' ;;
+    telegram-proxy/disable) echo 'Выключить прокси' ;;
+    *) return 1 ;;
+  esac
+}
+
+module_can_run() {
+  module_operation_name "$1" "$2" >/dev/null && module_remote_actions "$1" | grep -Fxq -- "$2"
+}
+
+module_button() {
+  jq -nc --arg t "$1" --arg d "$2" '[{text:$t,callback_data:$d}]'
+}
+
+bot_modules_show() {
+  local chat=$1 mid=${2:-} id=${3:-} text kb title status health op label
+  bot_update_admin "$chat" || return 0
+  local -a module_rows=()
+  if [[ -z $id ]]; then
+    text='<b>📦 Дополнительные модули</b>'
+    while read -r id; do
+      title=$(module_title "$id") || continue
+      status=$(module_status "$id") || status=unknown
+      module_rows+=("$(module_button "$title · $(module_label "$status")" "mod:view:$id")")
+    done < <(module_ids)
+    module_rows+=("$(module_button '‹ Главное меню' menu)")
+  else
+    title=$(module_title "$id") || return 0
+    status=$(module_status "$id") || status=unknown
+    health=$(module_health "$id") || health=unknown
+    text=$(printf '<b>%s</b>\nНастройка — %s\nСостояние — %s' "$title" "$(module_label "$status")" "$(module_label "$health")")
+    if [[ $id == telegram-bot ]]; then
+      text+=$'\nОтключение доступно только через SSH.'
+    elif [[ $id == fail2ban && $status == active ]]; then
+      module_rows+=("$(module_button 'Баны и статистика SSH' f2b:p:0)")
+    elif [[ $id == telegram-proxy ]]; then
+      if [[ $status == configured_disabled ]]; then text+=$'\nСсылка сохранена для включения.'; fi
+      if [[ $DRY != 1 ]]; then
+        local unit
+        for unit in telemt tproxy-server; do
+          if systemctl is-active --quiet "$unit"; then label=active; else label=not_active; fi
+          text+=$(printf '\n%s — %s' "$unit" "$(module_label "$label")")
+        done
+      fi
+    fi
+    while read -r op; do
+      label=$(module_operation_name "$id" "$op") || continue
+      module_rows+=("$(module_button "$label" "mod:ask:$id:$op")")
+    done < <(module_remote_actions "$id")
+    module_rows+=("$(module_button '↻ Проверить' "mod:view:$id")" "$(module_button '‹ Модули' modules)")
+  fi
+  kb=$(printf '%s\n' "${module_rows[@]}" | jq -sc '{inline_keyboard:.}') || return 1
+  if [[ -n $mid ]]; then tg_edit "$chat" "$mid" "$text" "$kb"
+  else tg_send "$chat" "$text" "$kb"; fi
+}
+
+# One pending operation per admin, outside backups. Bind it to the private
+# message and consume under flock before launching any privileged command.
+module_ticket() { (
+  local mode=$1 chat=$2 mid=$3 key=$4 file now nonce stamp msg id op
+  [[ $chat =~ ^[1-9][0-9]{0,19}$ && $mid =~ ^[1-9][0-9]{0,19}$ ]] || return 1
+  umask 077
+  mkdir -p "$MODULE_CONFIRM_DIR" || return 1
+  file="$MODULE_CONFIRM_DIR/$chat"
+  exec 8>"$file.lock" || return 1
+  flock -w 3 8 || return 1
+  now=$(date +%s) || return 1
+  if [[ $mode == issue ]]; then
+    nonce=$(openssl rand -hex 12) || return 1
+    printf '%s %s %s %s %s\n' "$now" "$mid" "$nonce" "$key" "$5" >"$file" || return 1
+    echo "$nonce"
+    return
+  fi
+  [[ -f $file ]] && read -r stamp msg nonce id op <"$file" || return 1
+  [[ $msg == "$mid" && $nonce == "$key" ]] || return 1
+  rm -f -- "$file" || return 1
+  [[ $stamp =~ ^[0-9]{1,11}$ ]] && (( now >= stamp && now - stamp < 120 )) || return 1
+  printf '%s %s\n' "$id" "$op"
+); }
+
+bot_module_callback() {
+  local chat=$1 mid=$2 data=$3 id op label nonce kb choice pair warning
+  bot_update_admin "$chat" || return 0
+  [[ $mid =~ ^[1-9][0-9]{0,19}$ ]] || return 0
+  if [[ $data =~ ^mod:view:([a-z0-9-]+)$ ]]; then
+    bot_modules_show "$chat" "$mid" "${BASH_REMATCH[1]}"
+  elif [[ $data =~ ^mod:ask:([a-z0-9-]+):([a-z]+)$ ]]; then
+    id=${BASH_REMATCH[1]} op=${BASH_REMATCH[2]}
+    module_can_run "$id" "$op" || { bot_modules_show "$chat" "$mid"; return; }
+    label=$(module_operation_name "$id" "$op") || return 1
+    warning='Соединения через прокси могут прерваться.'
+    if [[ $id == fail2ban ]]; then warning='Недавние ошибки SSH могут привести к бану. Проверьте доступ к консоли VPS.'; fi
+    nonce=$(module_ticket issue "$chat" "$mid" "$id" "$op") || { tg_send "$chat" 'Не удалось создать подтверждение.'; return; }
+    kb=$(jq -nc --arg n "$nonce" '{inline_keyboard:[[{text:"Подтвердить",callback_data:("mod:yes:"+$n)},{text:"Отмена",callback_data:("mod:no:"+$n)}]]}')
+    tg_edit "$chat" "$mid" "$label? $warning Подтверждение действует 2 минуты." "$kb"
+  elif [[ $data =~ ^mod:(yes|no):([0-9a-f]{24})$ ]]; then
+    choice=${BASH_REMATCH[1]} nonce=${BASH_REMATCH[2]}
+    pair=$(module_ticket take "$chat" "$mid" "$nonce") || { tg_send "$chat" 'Подтверждение устарело или уже использовано. Откройте /modules.'; return; }
+    read -r id op <<<"$pair"
+    if [[ $choice == no ]]; then bot_modules_show "$chat" "$mid" "$id"; return; fi
+    module_can_run "$id" "$op" || { bot_modules_show "$chat" "$mid"; return; }
+    if [[ $DRY == 1 ]]; then tg_send "$chat" 'Режим AX_DRY. Изменения отключены.'; return; fi
+    tg_edit "$chat" "$mid" 'Запускаю операцию. Результат придёт отдельным сообщением.' || true
+    if ! systemd-run --quiet --collect --unit=autoxray-module --property=Type=exec \
+        "$AX_BIN" bot-module-worker "$chat" "$id" "$op" >/dev/null 2>&1; then
+      tg_send "$chat" 'Не удалось запустить операцию. Проверьте systemctl status autoxray-module и /modules.'
+    fi
+  fi
+}
+
+bot_module_apply() {
+  local chat=$1 id=$2 op=$3
+  bot_update_admin "$chat" && module_can_run "$id" "$op" || return 1
+  case "$id/$op" in
+    fail2ban/install) module_install "$id" ;;
+    telegram-proxy/provision) module_provision "$id" ;;
+    telegram-proxy/update) module_update "$id" ;;
+    telegram-proxy/enable|telegram-proxy/disable) module_toggle "$id" "$op" ;;
+    *) return 1 ;;
+  esac
+}
+
+bot_module_worker() {
+  [[ $# == 3 && $DRY != 1 && $EUID -eq 0 ]] || return 1
+  bot_module_job "$@"
+}
+
+bot_module_job() {
+  local chat=$1 id=$2 op=$3 label rc=0 msg
+  label=$(module_operation_name "$id" "$op") && bot_update_admin "$chat" || return 1
+  export DEBIAN_FRONTEND=noninteractive
+  with_update_lock bot_module_apply "$chat" "$id" "$op" </dev/null >/dev/null 2>&1 || rc=$?
+  bot_update_admin "$chat" || return 1
+  case $rc in
+    0) msg="✅ $label — выполнено." ;;
+    75) msg='Другая операция обслуживания уже выполняется.' ;;
+    *) msg="⚠️ $label — ошибка или состояние изменилось. Проверьте autoxray doctor." ;;
+  esac
+  tg_send "$chat" "$msg" || true
+  bot_modules_show "$chat" '' "$id" || true
+  return "$rc"
+}
+
+
 
 # Архив настроек: state.json, конфиги, сертификаты, сайт. Файл с паролем бэкапов в него не попадает.
 backup_make() { # файл
@@ -7879,7 +8119,7 @@ bot_help() {
 /del <code>имя</code> — удалить (с подтверждением)
 /stats — трафик
 /doctor — диагностика
-/modules — список дополнительных компонентов
+/modules — состояние и управление модулями
 /warp — состояние WARP
 /rules — серверные правила Xray (direct)
 /rule <code>allow|block|del домен</code> — исключения
@@ -8111,7 +8351,8 @@ bot_callback() { # chat message_id callback_id data
         askigndel) bot_f2b_confirm_ignore "$chat" del "${data#f2b:askigndel:}" ;;
         do|cancel) [[ -z $d ]] && bot_f2b_finish "$chat" "$c" "$b" ;;
       esac ;;
-    modules) [[ $data == modules ]] && bot_modules_show "$chat" ;;
+    modules) [[ $data == modules ]] && bot_modules_show "$chat" "$mid" ;;
+    mod) bot_module_callback "$chat" "$mid" "$data" ;;
     rules) bot_rules_show "$chat" ;;
     r)
       case $b in
@@ -8392,6 +8633,9 @@ bot_handle_update() { # json одного update
   if [[ $text == "/start "* ]]; then
     bot_invite_redeem "$chat" "$uid" "$(printf '%s' "${text#/start }" | tr -d '[:space:]' | head -c 40)" "$(jq -r '(.message.from | (.first_name // "") + " @" + (.username // "-"))' <<<"$u")"
     return 0
+  fi
+  if [[ $data == mod:* || $data == modules || $text == /modules* ]]; then
+    [[ $chat == "$uid" ]] && bot_update_admin "$uid" || return 0
   fi
   if ! bot_is_admin "$uid"; then                       # посторонним бот не отвечает, привязанным клиентам отвечает по-своему
     local cname; cname=$(user_by_tg "$uid")
@@ -9096,6 +9340,7 @@ main() {
     migrate)      cmd_migrate "$@" ;;
     node|nodes)   cmd_node "$@" ;;
     self-update)  with_update_lock cmd_self_update "${1:-}" ;;
+    bot-module-worker) bot_module_worker "$@" ;;
     bot-update-worker) with_update_lock bot_update_worker "$@" ;;
     uninstall)    cmd_uninstall ;;
     selfcheck)    post_update_check ;;
