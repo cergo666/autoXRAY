@@ -28,10 +28,33 @@ die() { echo -e "${RED}❌ $*${NC}" >&2; exit 1; }
 
 INSTALL_UI=auto
 case ${1:-} in
+    --tui|--tui-setup)
+        action=$1
+        shift
+        [[ -n ${BASH_SOURCE[0]:-} ]] || die "Для TUI нужна локальная копия проекта."
+        root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+        [[ -f $root/tools/tui_installer.py ]] || die "Нет tools/tui_installer.py. Запустите из полной копии проекта."
+        venv="${HOME:?}/.local/share/autoxray/tui-3.0.6"
+        if (( EUID == 0 )); then venv=/root/.local/share/autoxray/tui-3.0.6; fi
+        if [[ $action == --tui-setup ]]; then
+            [[ $# -eq 0 ]] || die "Использование: bash install.sh --tui-setup"
+            umask 077
+            python3 -m venv "$venv" || die "Установите python3 и python3-venv, затем повторите настройку."
+            "$venv/bin/python" -m pip install --only-binary=:all: --require-hashes -r "$root/tools/tui-requirements.txt" || die "Не удалось установить зависимости TUI."
+            (cd "$root/tools" && "$venv/bin/python" -B -c 'from tui_progress import check_dependencies; check_dependencies()') || die "Проверка TUI не пройдена."
+            echo "Готово. Для предпросмотра выполните bash install.sh --tui"
+            exit 0
+        fi
+        py=python3
+        if [[ -x $venv/bin/python ]]; then py=$venv/bin/python; fi
+        command -v "$py" >/dev/null || die "Установите python3 и python3-venv."
+        exec "$py" -B "$root/tools/tui_installer.py" "$@"
+        ;;
     --wizard) INSTALL_UI=wizard; shift ;;
     --plain) INSTALL_UI=plain; shift ;;
     --help|-h)
         echo "Использование: bash install.sh [--wizard|--plain] [домен [vless://узел ...]]"
+        echo "Локальная копия: bash install.sh --tui-setup | --tui [--install-local]"
         exit 0 ;;
 esac
 if [[ $INSTALL_UI == auto ]]; then
@@ -41,6 +64,65 @@ if [[ $INSTALL_UI == auto ]]; then
     fi
 fi
 [[ $INSTALL_UI != wizard || ( -t 0 && -t 1 && ${TERM:-dumb} != dumb ) ]] || die "Для мастера нужен интерактивный терминал."
+
+# Private final report: retain exit status but do not expose credentials to
+# the opt-in TUI diagnostics. Ordinary CLI output remains unchanged.
+install_private_report() {
+    if [[ ${AX_INSTALL_DIAGNOSTICS:-0} == 1 && ${AX_INSTALL_PROGRESS:-0} == 1 && -n ${AX_INSTALL_EVENT_FD:-} ]]; then
+        "$@" >/dev/null 2>&1
+    else
+        "$@"
+    fi
+}
+
+# Opt-in progress protocol for a frontend; ordinary stdout remains unchanged by default.
+# A dedicated descriptor is optional for compatibility with the stdout protocol.
+install_event() {
+    if [[ -n ${AX_INSTALL_EVENT_FD:-} ]]; then
+        [[ $AX_INSTALL_EVENT_FD =~ ^[1-9][0-9]*$ && $AX_INSTALL_EVENT_FD != 1 && $AX_INSTALL_EVENT_FD != 2 ]] || return 1
+        printf '%s\n' "$1" >&"$AX_INSTALL_EVENT_FD"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+install_progress() {
+    if [[ ${AX_INSTALL_PROGRESS:-0} == 1 ]]; then
+        install_event "####$1####Установка autoXRAY####$2####" || die "Канал событий установки недоступен."
+    fi
+    return 0
+}
+
+# Terminal result is separate from percentages. Only fixed diagnostic codes
+# enter this record; do not include raw command output or user-supplied values.
+INSTALL_WARNINGS=()
+install_warning() {
+    INSTALL_WARNINGS+=("$1")
+    if [[ -n ${2:-} ]]; then echo -e "${YEL}$2${NC}"; fi
+    return 0
+}
+
+install_result() {
+    [[ ${AX_INSTALL_PROGRESS:-0} == 1 ]] || return 0
+    if (( ${#INSTALL_WARNINGS[@]} )); then
+        local IFS=,
+        install_event "AX_INSTALL_RESULT=warnings:${INSTALL_WARNINGS[*]}"
+    else
+        install_event 'AX_INSTALL_RESULT=completed'
+    fi
+}
+
+# Probe each service separately: systemctl is-active with multiple units
+# can succeed when only one unit is active.
+install_core_healthy() {
+    systemctl is-active --quiet xray && systemctl is-active --quiet nginx
+}
+
+if [[ ${AX_INSTALL_PROGRESS:-0} == 1 && -n ${AX_INSTALL_EVENT_FD:-} ]]; then
+    [[ $AX_INSTALL_EVENT_FD =~ ^[1-9][0-9]*$ && $AX_INSTALL_EVENT_FD != 1 && $AX_INSTALL_EVENT_FD != 2 ]] || die "Некорректный канал событий установки."
+fi
+install_progress 0 "Проверка окружения"
+
 
 [[ $EUID -eq 0 ]] || die "Скрипту нужны root права!"
 . /etc/os-release 2>/dev/null
@@ -269,6 +351,7 @@ install_options() {
 # ==========================================
 # Пакеты и nginx
 # ==========================================
+install_progress 5 "Установка зависимостей"
 KEYRING_PKG=$([ "$ID" = "ubuntu" ] && echo "ubuntu-keyring" || echo "debian-archive-keyring")
 
 install_stage "1/6" "Системные пакеты и nginx"
@@ -303,6 +386,7 @@ systemctl enable --now cron
 # ==========================================
 # Проверка DNS
 # ==========================================
+install_progress 20 "Проверка DNS"
 LOCAL_IPS=$(hostname -I)
 DNS_IPS=$(dig +short "$DOMAIN" | grep -E '^[0-9]+\.')
 MATCH=false
@@ -322,9 +406,11 @@ if [ "$MATCH" != true ]; then
 fi
 
 # ==========================================
+install_progress 25 "Настройка параметров"
 # Ядро: BBR, лимиты
 # ==========================================
 [[ $INSTALL_UI != plain ]] || install_options
+install_progress 30 "Настройка системы"
 cat <<EOF > /etc/sysctl.d/999-autoXRAY.conf
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
@@ -350,6 +436,7 @@ echo -e "${GRN}Лимиты применены. Текущий ulimit -n: $(ulim
 # CLI autoxray, шаблоны, сайт-маскировка
 # ==========================================
 install_stage "2/6" "autoXRAY и шаблоны"
+install_progress 35 "Установка CLI и шаблонов"
 echo -e "${YEL}Устанавливаем autoxray...${NC}"
 RELEASE_FILES=(autoxray templates/sub.html templates/nginx.conf templates/report.html templates/fail2ban_report.html templates/dashboard.html templates/gen_page.sh templates/server_rules.py
                components/telegram/install.sh components/telegram/update.sh components/telegram/uninstall.sh components/telegram/artifacts.sh)
@@ -403,7 +490,12 @@ elif [ "$INIT_MODE" = direct ] && [ -f /usr/local/etc/xray/config.json ] \
     fi
 fi
 if [ "$REUSE" != true ]; then
-    autoxray setup-fail2ban --install || die "Не удалось подготовить защиту SSH."
+    if [[ ${AX_FAIL2BAN:-} =~ ^[Nn]$ ]]; then
+        install_progress 45 "Пропущено — Fail2ban SSH"
+    else
+        install_progress 45 "Подготовка дополнительных компонентов"
+    fi
+    autoxray modules bootstrap fail2ban || die "Не удалось подготовить защиту SSH."
     AUTH_PATHS=(
         "/api/v1/authenticate" "/api/auth/login" "/auth/session" "/v2/login"
         "/api/v1/session" "/gateway/auth" "/sso/authenticate" "/api/v2/token"
@@ -413,7 +505,7 @@ if [ "$REUSE" != true ]; then
 fi
 [ "$(jq -r '.mode // "direct"' "$AX_STATE" 2>/dev/null)" = bridge ] && INIT_MODE=bridge
 
-bash "$STAGE/templates/gen_page.sh" "$WEB_PATH" "$AUTH_PATH" || echo -e "${YEL}Сайт-маскировка не сгенерирована, используется заглушка.${NC}"
+bash "$STAGE/templates/gen_page.sh" "$WEB_PATH" "$AUTH_PATH" || install_warning web_page "Сайт-маскировка не сгенерирована, используется заглушка."
 [ -f "$WEB_PATH/index.html" ] || echo "<!DOCTYPE html><html><head><meta charset='utf-8'><title>$DOMAIN</title></head><body><h1>Server Ready</h1></body></html>" > "$WEB_PATH/index.html"
 
 # ==========================================
@@ -421,6 +513,7 @@ bash "$STAGE/templates/gen_page.sh" "$WEB_PATH" "$AUTH_PATH" || echo -e "${YEL}�
 # ==========================================
 # Установщик Xray закреплён на commit и SHA-256 проверяется перед запуском.
 install_stage "3/6" "Ядро Xray"
+install_progress 50 "Установка Xray"
 XRAY_INSTALLER=$(mktemp)
 XRAY_INSTALLER_URL="${AX_XRAY_INSTALLER:-https://raw.githubusercontent.com/XTLS/Xray-install/04e6f3bd9534811ed901a48c47b2c042dd64eb3a/install-release.sh}"
 XRAY_INSTALLER_SHA256="${AX_XRAY_INSTALLER_SHA256:-934ecb26ded1089f849ac238d5170f1159fe4b6ca300d4f1e67730bd41fe58cf}"
@@ -437,6 +530,7 @@ command -v xray >/dev/null || die "Xray не найден после устан�
 # ACME.SH (сертификат)
 # ==========================================
 install_stage "4/6" "Сертификат HTTPS"
+install_progress 65 "Настройка Nginx и TLS"
 CONFIG_PATH="/etc/nginx/conf.d/default.conf"
 mkdir -p /var/www/html
 
@@ -532,27 +626,33 @@ echo -e "\n${GRN}✅ Сертификат настроен, acme.sh обновл
 # ==========================================
 # Состояние autoxray (первый пользователь, пути, ключи)
 # ==========================================
+install_progress 78 "Настройка состояния"
 if [ "$REUSE" != true ]; then
     autoxray init --domain "$DOMAIN" --fp "$fpBro" --xhttp-path "$path_xhttp" --auth-path "$AUTH_PATH" \
         --web "$WEB_PATH" --user "$AX_USER" --xray-version "$XRAY_VERSION" --mode "$INIT_MODE" "${INIT_NODES[@]}" \
         || die "autoxray init не выполнен"
 fi
 
-# Переменные для web-proxy.sh (берёт их из окружения)
-export DOMAIN WEB_PATH
-socksUser=$(jq -r .socks.user /etc/autoxray/state.json)
-socksPasw=$(jq -r .socks.pass /etc/autoxray/state.json)
-export socksUser socksPasw
-
 # ==========================================
 # Telegram Web Proxy
 # ==========================================
 install_stage "5/6" "Службы, WARP и подписки"
+# The default AX_TG=y must not resume a proxy explicitly paused by the admin.
+if [[ $REUSE == true && $INSTALL_MTP == true ]]; then
+    proxy_status=$(autoxray modules status telegram-proxy) || die "Не удалось определить состояние Telegram Proxy."
+    if [[ $proxy_status == 'telegram-proxy: configured_disabled' ]]; then
+        INSTALL_MTP=false
+        echo "Telegram Proxy остаётся на паузе. Для включения: autoxray modules enable telegram-proxy --yes"
+    fi
+fi
+if [[ $INSTALL_MTP != true ]]; then
+    install_progress 82 "Пропущено — Telegram Proxy"
+else
+    install_progress 82 "Настройка Telegram Proxy"
+fi
 if [ "$INSTALL_MTP" = true ]; then
     echo -e "\n\n${GRN}Устанавливаем Telegram Web Proxy ${NC}"
-    # shellcheck disable=SC1090
-    source "$STAGE/components/telegram/install.sh"
-    [ -n "$MTProto" ] && autoxray telegram set "$MTProto"   # заодно пересоберёт nginx.conf и подписки
+    autoxray modules provision telegram-proxy --yes || die "Не удалось настроить Telegram Web Proxy."
 else
     echo -e "\n\n${YEL}Установка Telegram Web Proxy пропущена.${NC}"
 fi
@@ -560,27 +660,38 @@ fi
 # ==========================================
 # WARP, конфиг Xray, подписки, учёт трафика
 # ==========================================
+if [[ $WARP_MODE == off ]]; then
+    install_progress 88 "Пропущено — WARP"
+else
+    install_progress 88 "Настройка WARP"
+fi
 if [ "$WARP_MODE" != off ]; then
-    autoxray warp depth "$WARP_DEPTH"
-    autoxray warp nightly "$WARP_NIGHTLY"
+    autoxray warp depth "$WARP_DEPTH" || install_warning warp_depth "Не удалось настроить глубину сканирования WARP."
+    autoxray warp nightly "$WARP_NIGHTLY" || install_warning warp_nightly "Не удалось настроить ночную проверку WARP."
 fi
 case $WARP_MODE in
-    on) autoxray warp on || echo -e "${YEL}WARP не подключён — повторите позже: autoxray warp on${NC}" ;;
-    ru) autoxray warp ru on || echo -e "${YEL}WARP не подключён — повторите позже: autoxray warp ru on${NC}" ;;
+    on) autoxray warp on || install_warning warp_connect "WARP не подключён — повторите позже: autoxray warp on" ;;
+    ru) autoxray warp ru on || install_warning warp_connect "WARP не подключён — повторите позже: autoxray warp ru on" ;;
 esac
 
+install_progress 94 "Применение конфигурации"
 autoxray render || die "Не удалось применить конфигурацию Xray (autoxray render)"
 
-autoxray setup-cron
+autoxray setup-cron || install_warning cron_setup "Не удалось настроить задачи cron."
 
 # ==========================================
 # Telegram-бот администратора (по желанию)
 # ==========================================
+if [[ -z $AX_BOT_TOKEN && ( ! -t 0 || -n $AX_NO_BOT ) ]]; then
+    install_progress 97 "Пропущено — Telegram Bot"
+else
+    install_progress 97 "Настройка Telegram Bot"
+fi
 if [ -n "$AX_BOT_TOKEN" ]; then
-    autoxray bot setup --token "$AX_BOT_TOKEN" ${AX_BOT_ADMIN:+--admin "$AX_BOT_ADMIN"} || echo -e "${YEL}Бот не настроен, повторите: autoxray bot setup${NC}"
+    autoxray modules provision telegram-bot --yes || install_warning bot_setup "Бот не настроен, повторите: autoxray bot setup"
 elif [ -t 0 ] && [ -z "$AX_NO_BOT" ]; then
     read -r -p "$(echo -e "\n${YEL}Настроить Telegram-бота для управления сервером сейчас? (y/N):${NC} ")" want_bot
-    if [[ "$want_bot" =~ ^[Yy]$ ]]; then autoxray bot setup || echo -e "${YEL}Бот не настроен, повторите: autoxray bot setup${NC}"; fi
+    if [[ "$want_bot" =~ ^[Yy]$ ]]; then autoxray modules provision telegram-bot --yes || install_warning bot_setup "Бот не настроен, повторите: autoxray bot setup"; fi
 fi
 
 # ==========================================
@@ -588,12 +699,21 @@ fi
 # ==========================================
 install_stage "6/6" "Проверка результата"
 autoxray selfcheck || die "Установка выполнена, но итоговая проверка служб или подписки завершилась ошибкой. Выполните autoxray doctor."
+if [[ ${AX_INSTALL_PROGRESS:-0} == 1 ]]; then
+    install_core_healthy || die "Xray или Nginx не запущен после установки."
+    # Reinstallation deliberately preserves the existing Fail2ban policy.
+    if [[ $REUSE == true && ${AX_FAIL2BAN:-} =~ ^[Yy]$ ]]; then
+        [[ $(autoxray modules health fail2ban 2>/dev/null) == "fail2ban: active" ]] \
+            || install_warning fail2ban_unavailable "Fail2ban не активен; существующая настройка сохранена."
+    fi
+fi
+install_progress 99 "Вывод результата"
 echo -e "\n${BOLD}${MAG}🎉 Установка завершена${NC}"
-autoxray status
+install_private_report autoxray status || install_warning status_report "Не удалось вывести состояние autoXRAY."
 
 echo -e "\n${BOLD}${YEL}Первый пользователь «$AX_USER»${NC}"
-autoxray user link "$AX_USER"
-if [[ $INSTALL_UI == wizard ]]; then autoxray user qr "$AX_USER"; fi
+install_private_report autoxray user link "$AX_USER" || install_warning user_link "Не удалось вывести ссылки пользователя."
+if [[ $INSTALL_UI == wizard ]]; then install_private_report autoxray user qr "$AX_USER"; fi
 
 echo -e "${BOLD}${MAG}▌📱 Куда вставить подписку${NC}"
 echo -e "  iOS / macOS ${DIM}—${NC} Happ, v2rayTun"
@@ -608,3 +728,5 @@ echo -e "  ${CYAN}autoxray doctor${NC}                                ${DIM}ди
 echo -e "  ${CYAN}autoxray bot setup${NC}                             ${DIM}Telegram-бот для управления${NC}"
 echo -e "  ${CYAN}autoxray firewall${NC}                              ${DIM}файрвол (по желанию)${NC}"
 echo -e "\n${DIM}Документация и релизы: https://github.com/cergo666/autoXRAY${NC}\n"
+
+install_result
