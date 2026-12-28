@@ -18,9 +18,14 @@ if [ "$scenario" = verify ]; then
     rm -rf /tmp/rel/v9.9.9; mkdir -p /tmp/rel/v9.9.9; cp -r /opt/autoxray/autoxray /opt/autoxray/templates /opt/autoxray/components /tmp/rel/v9.9.9/
     (cd /tmp/rel/v9.9.9 && files=$(sed -n '/^RELEASE_FILES=(/,/)/p' autoxray | tr -d '()' | sed 's/^RELEASE_FILES=//' | tr ' ' '\n' | grep -E '^[A-Za-z0-9_./-]+$') && sha256sum $files > FILES.sha256)
     sed -i '/templates\/sub.html/d' /tmp/rel/v9.9.9/FILES.sha256
-    AX_TG=n AX_FP=2 AX_USER=anna AX_WARP=n AUTOXRAY_REF=v9.9.9 AUTOXRAY_RAW=file:///tmp/rel AX_SUMS_BASE=file:///tmp/rel \
+    AX_INSTALL_PROGRESS=1 AX_TG=n AX_FP=2 AX_USER=anna AX_WARP=n AUTOXRAY_REF=v9.9.9 AUTOXRAY_RAW=file:///tmp/rel AX_SUMS_BASE=file:///tmp/rel \
         bash /opt/autoxray/install.sh vpn.test </dev/null >/tmp/install-missing-sum.log 2>&1 \
         && fail "неполный манифест принят" || { grep -q 'Манифест релиза' /tmp/install-missing-sum.log && pass "неполный манифест отклонён" || fail "неполный манифест: другая ошибка"; }
+    if grep -q '^AX_INSTALL_RESULT=' /tmp/install-missing-sum.log; then
+        fail "ошибочная установка сообщила об успехе"
+    else
+        pass "при ошибке итоговая запись отсутствует"
+    fi
     (cd /tmp/rel/v9.9.9 && files=$(sed -n '/^RELEASE_FILES=(/,/)/p' autoxray | tr -d '()' | sed 's/^RELEASE_FILES=//' | tr ' ' '\n' | grep -E '^[A-Za-z0-9_./-]+$') && sha256sum $files > FILES.sha256)
     echo '<!-- подмена -->' >> /tmp/rel/v9.9.9/templates/sub.html
     AX_TG=n AX_FP=2 AX_USER=anna AX_WARP=n AUTOXRAY_REF=v9.9.9 AUTOXRAY_RAW=file:///tmp/rel AX_SUMS_BASE=file:///tmp/rel \
@@ -49,8 +54,10 @@ export AX_TEST_F2B_STATUS_LOG=/tmp/install-fail2ban-status.log
 : >"$AX_TEST_F2B_STATUS_LOG"
 
 run_install() {
-    AX_TG=n AX_FP=${1:-2} AX_USER=anna AX_WARP=n AX_MIGRATE=${2:-y} AX_FAIL2BAN=${3:-} AUTOXRAY_SRC=/opt/autoxray \
-        bash /opt/autoxray/install.sh "$DOMAIN" </dev/null >/tmp/install.log 2>&1
+    local event_fd=''
+    [[ ${4:-0} != 1 ]] || event_fd=3
+    AX_INSTALL_PROGRESS=${4:-0} AX_INSTALL_EVENT_FD=$event_fd AX_TG=n AX_FP=${1:-2} AX_USER=anna AX_WARP=n AX_MIGRATE=${2:-y} AX_FAIL2BAN=${3:-} AUTOXRAY_SRC=/opt/autoxray \
+        bash /opt/autoxray/install.sh "$DOMAIN" </dev/null >/tmp/install.log 2>&1 3>/tmp/install.events
 }
 
 if [ "$scenario" = migrate ]; then
@@ -63,11 +70,20 @@ if [ "$scenario" = migrate ]; then
 fi
 
 step "install.sh $scenario"
-run_install 2 y && pass "install.sh завершился успешно" || { fail "install.sh упал"; tail -n 25 /tmp/install.log; finish; exit 1; }
+run_install 2 y "" 1 && pass "install.sh завершился успешно" || { fail "install.sh упал"; tail -n 25 /tmp/install.log; finish; exit 1; }
 tail -n 12 /tmp/install.log | sed 's/\x1b\[[0-9;]*m//g'
 grep -qF '\033' /tmp/install.log && fail "в выводе установщика остались «сырые» escape-последовательности" || pass "вывод установщика без «сырых» escape-кодов"
 
 step "Результат установки"
+# The container uses stub systemctl but actually starts Xray and Nginx.
+[ "$(grep -c '^AX_INSTALL_RESULT=' /tmp/install.events)" = 1 ] && grep -qx 'AX_INSTALL_RESULT=completed' /tmp/install.events \
+    && pass "итоговая запись подтверждает успех" || fail "нет единственной успешной итоговой записи"
+if grep -Eq '^(####[0-9]+####|AX_INSTALL_RESULT=)' /tmp/install.log || ! grep -qx '####99####Установка autoXRAY####Вывод результата####' /tmp/install.events; then
+    fail "события не изолированы от stdout/stderr"
+else
+    pass "события передаются через отдельный дескриптор"
+fi
+
 check "state.json создан" test -s /etc/autoxray/state.json
 check "autoxray в PATH" autoxray version
 check "xray -test" xray run -test -c /usr/local/etc/xray/config.json
@@ -99,6 +115,11 @@ uuid_before=$(jq -r '.users[0].uuid' /etc/autoxray/state.json)
 fail2ban_status_before=$(sha256sum <"$AX_TEST_F2B_STATUS_LOG")
 run_install 1 y y && pass "повторный install.sh успешен" || { fail "повторный install.sh упал"; tail -n 15 /tmp/install.log; }
 grep -qF "Сертификат для $DOMAIN уже существует" /tmp/install.log && pass "действующий сертификат переиспользован" || fail "повторный выпуск сертификата"
+if grep -q '^AX_INSTALL_RESULT=' /tmp/install.log; then
+    fail "обычный режим вывел итоговую запись TUI"
+else
+    pass "обычный режим без итоговой записи TUI"
+fi
 [ "$uuid_before" = "$(jq -r '.users[0].uuid' /etc/autoxray/state.json)" ] && pass "UUID не изменился при повторном запуске" || fail "UUID изменился"
 [ "$(sha256sum </etc/fail2ban/jail.local)" = "$fail2ban_before" ] && pass "существующие настройки Fail2ban сохранены" || fail "конфигурация Fail2ban изменилась"
 [ "$(sha256sum <"$AX_TEST_F2B_STATUS_LOG")" = "$fail2ban_status_before" ] && pass "повторная установка пропустила Fail2ban" || fail "Fail2ban проверен повторно"
