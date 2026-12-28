@@ -6169,9 +6169,22 @@ ox_restart_checked() {
   return 1
 }
 
+# A group-readable external YAML must remain readable at the instant of rename.
+# Set ownership before mode because chown may clear mode bits.
+ox_replace_yaml() {
+  local target=$1 value=$2 mode=$3 staged
+  staged=$(mktemp -- "${target%/*}/.oxidns-new.XXXXXXXX") || return 1
+  if ox_config "$value" "$mode" >"$staged" &&
+      chown --reference="$target" -- "$staged" &&
+      chmod --reference="$target" -- "$staged" &&
+      mv -fT -- "$staged" "$target"; then return 0; fi
+  rm -f -- "$staged"
+  return 1
+}
+
 # Called under the maintenance and state locks. Never overwrite a modified YAML.
 ox_save_settings() { (
-  local op=$1 value current mode target unit backup permissions
+  local op=$1 value current mode target unit backup
   ox_can_apply "$op" || return 1
   current=$(ox_current) && value=$(ox_parse_draft "$op") && mode=$(st '.oxidns.mode') || return 1
   target=$OX_DIR/config.yaml
@@ -6179,10 +6192,9 @@ ox_save_settings() { (
   if [[ $mode == external ]]; then target=$OX_EXTERNAL_CONFIG; unit=oxidns.service; fi
   ox_match_config "$target" "$current" "$mode" || return 77
   systemctl is-active --quiet "$unit" || return 1
-  permissions=$(stat -c %a "$target") || return 1
   backup=$(mktemp -- "${target%/*}/.oxidns-old.XXXXXXXX") || return 1
   if ! cp -p -- "$target" "$backup"; then rm -f -- "$backup"; return 1; fi
-  if ! write_generated_file "$target" "$permissions" ox_config "$value" "$mode"; then
+  if ! ox_replace_yaml "$target" "$value" "$mode"; then
     rm -f -- "$backup"; return 1
   fi
   if ox_restart_checked "$unit" &&

@@ -139,6 +139,9 @@ if [[ $scenario == fresh ]]; then
         jq -e --arg link "$paused" '.telegram == {enabled:false, link:"", paused_link:$link}' "$state" >/dev/null &&
         pass "Переустановка завершена, пауза и ссылка сохранены" || fail "Нарушена переустановка с прокси на паузе"
 
+    check "OxiDNS: внешний YAML 0640 доступен группе после замены и отката" \
+        env AX_TEST_OX_GROUP=1 bash /opt/autoxray/tests/test-oxidns-settings.sh
+
     step "OxiDNS: запрос через Xray и nginx после повторного render"
     # Local HTTP fixture only. No public resolver or release downloads.
     python3 - <<'PY' &

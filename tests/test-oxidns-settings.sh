@@ -20,6 +20,11 @@ systemctl() { [[ $1 == is-active ]]; }
 systemd-run() { echo "${*: -1}" >>"$tmp/jobs"; }
 ox_restart_checked() {
   echo "$1" >>"$tmp/restarts"
+  if [[ $1 == oxidns.service ]]; then
+    check_yaml || return 1
+    ! grep -q 'size: 8192' "$OX_EXTERNAL_CONFIG"
+    return
+  fi
   [[ ! -e $tmp/bad ]] || ! grep -q 'size: 8192' "$OX_DIR/config.yaml"
 }
 button() { jq -er --arg label "$1" '[.inline_keyboard[][]|select(.text|contains($label))|.callback_data][0] // empty' "$tmp/kb"; }
@@ -68,6 +73,21 @@ if bot_module_apply 123 oxidns "dns-$(ox_revision)-8-1024-1"; then exit 1; fi
 grep -q 'hand edited' "$OX_DIR/config.yaml"
 st_edit '.oxidns.mode="external" | del(.oxidns.settings)'
 ox_config 3-4096-2 external >"$OX_EXTERNAL_CONFIG"
+chmod 0640 "$OX_EXTERNAL_CONFIG"
+# The Docker fresh suite runs this as root with a distinct reader and group.
+if [[ ${AX_TEST_OX_GROUP:-0} == 1 ]]; then
+  chmod 0711 "$tmp"
+  chown 0:65533 "$OX_EXTERNAL_CONFIG"
+fi
+metadata=$(stat -c '%u:%g:%a' "$OX_EXTERNAL_CONFIG")
+check_yaml() {
+  [[ $(stat -c '%u:%g:%a' "$OX_EXTERNAL_CONFIG") == "$metadata" ]] || return 1
+  if [[ ${AX_TEST_OX_GROUP:-0} == 1 ]]; then
+    setpriv --reuid=65534 --regid=65533 --clear-groups cat "$OX_EXTERNAL_CONFIG" >/dev/null || return 1
+    if setpriv --reuid=65534 --regid=65534 --clear-groups cat "$OX_EXTERNAL_CONFIG" 2>/dev/null; then return 1; fi
+  fi
+}
+check_yaml
 if ox_current; then exit 1; fi
 if bot_module_apply 123 oxidns "dns-$(ox_revision)-8-1024-1"; then exit 1; fi
 locked ox_settings_permission allow-settings
@@ -76,6 +96,26 @@ grep -q 'dns.adguard-dns.com' "$OX_EXTERNAL_CONFIG"
 grep -q 'json_api: true' "$OX_EXTERNAL_CONFIG"
 grep -q 'level: info' "$OX_EXTERNAL_CONFIG"
 [[ $(tail -1 "$tmp/restarts") == oxidns.service ]]
+check_yaml
+cp "$OX_EXTERNAL_CONFIG" "$tmp/saved.yaml"
+cp "$STATE" "$tmp/saved.state"
+rc=0
+bot_module_apply 123 oxidns "dns-$(ox_revision)-8-8192-1" || rc=$?
+[[ $rc == 78 ]]
+check_yaml
+cmp "$tmp/saved.yaml" "$OX_EXTERNAL_CONFIG"
+cmp "$tmp/saved.state" "$STATE"
+# Ownership errors must prevent publication, even before the first restart.
+(
+  chown() { return 1; }
+  cp "$tmp/restarts" "$tmp/saved.restarts"
+  if bot_module_apply 123 oxidns "dns-$(ox_revision)-8-4096-1"; then exit 1; fi
+  cmp "$tmp/saved.restarts" "$tmp/restarts"
+  cmp "$tmp/saved.yaml" "$OX_EXTERNAL_CONFIG"
+  cmp "$tmp/saved.state" "$STATE"
+  check_yaml
+)
+echo 'OxiDNS: external YAML ownership, mode and rollback passed'
 locked ox_settings_permission deny-settings
 if ox_current; then exit 1; fi
 st_edit '.oxidns.enabled=false'
