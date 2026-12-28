@@ -26,7 +26,7 @@ class PreviewTest(unittest.TestCase):
 
     def test_selected(self):
         seen = {}
-        cfg = dict(BASE, proxy=True, warp='y', f2b=True, bot=True)
+        cfg = dict(BASE, oxidns=True, proxy=True, warp='y', f2b=True, bot=True)
         self.assertEqual(run_preview(cfg, delay=0, on_progress=seen.__setitem__),
                          ('warnings', ('bot_deferred',)))
         self.assertEqual(seen, {**STAGES, 97: 'Telegram Bot — настройка после установки'})

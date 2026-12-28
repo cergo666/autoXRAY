@@ -27,6 +27,7 @@ HELP = {
     'night': 'По умолчанию включено. Ночью перепроверяются 15 лучших адресов. Если все медленнее 300 мс, пересканируется весь выбранный набор и запоминается лучший адрес. Xray перезапускается только при смене на заметно лучший адрес. Изменить: autoxray warp nightly on или autoxray warp nightly off.',
     'bot': 'Управление сервером через Telegram. Создайте бота у @BotFather (/newbot). Для настройки после установки выполните autoxray bot setup, введите токен, отправьте боту сообщение и подтвердите администратора. /help — команды, /id — ваш ID. Не публикуйте токен.',
     'proxy': 'Web Proxy для Telegram (TeleMT / tproxy-server) на общем порту 443. Ссылка на личной странице пользователя. Не управляющий бот. Обновить: autoxray telegram update; удалить: autoxray telegram remove. Состояние модулей: /modules в боте. В обычном установщике включён по умолчанию, в тестовом TUI — нет.',
+    'oxidns': 'OxiDNS Full (x86_64). Личный DoH через HTTPS 443. DNS на 127.0.0.1:5300. Cloudflare и Google. Адрес: /modules в Telegram или autoxray dns url. Системный DNS не меняется.',
     'f2b': 'Защита SSH (по умолчанию выключена): 3 ошибки за 10 минут — бан на 24 часа, повторные до 30 дней. Недавние ошибки могут сразу заблокировать повторный вход. Нужна консоль VPS; снять бан: fail2ban-client set sshd unbanip IP. В боте: /fail2ban и /unban IP с подтверждением.',
     'bot_later': 'Оставьте галочку для настройки позже через autoxray bot setup. Снимите для ввода данных сейчас.',
     'bot_token': 'Токен от @BotFather после /newbot. В Preview используйте вымышленные данные. При установке токен проверяется через getMe.',
@@ -68,6 +69,7 @@ def demo_steps(cfg):
     if cfg['warp'] != 'n': steps.append('Настройка WARP')
     for key, title in [('proxy','Telegram Proxy'),('bot','Telegram Bot'),('f2b','Fail2ban')]:
         if cfg[key]: steps.append('Установка '+title)
+    if cfg.get('oxidns'): steps.append('Установка OxiDNS')
     return steps + ['Проверка служб']
 
 def summary(cfg):
@@ -85,6 +87,7 @@ def summary(cfg):
         lines.append("Telegram Bot: " + ('Настройка после установки' if cfg['bot'] else 'Пропустить'))
     for key, title in [('proxy', 'Telegram Proxy'), ('f2b', 'Fail2ban SSH')]:
         lines.append(title + (': Установить' if cfg[key] else ': Пропустить'))
+    lines.append("OxiDNS: " + ("Установить · DoH через 443" if cfg.get("oxidns") else "Пропустить"))
     lines.append("Миграция: " + ('Симуляция в Preview' if cfg['migrate'] else 'Отключена'))
     return '\n'.join(lines)
 
@@ -117,6 +120,7 @@ def run(scenario, *, live=False, diagnostic_logs=False):
     later=u.CheckBox('Настроить после установки',True)
     token=u.Edit('Токен бота: ', mask='*')
     admin=u.Edit('Telegram ID администратора: ')
+    oxidns=u.CheckBox('OxiDNS · личный DNS over HTTPS',False)
     f2b=u.CheckBox('Fail2ban SSH',False)
     migrate=u.CheckBox('Смоделировать миграцию (только Preview)', False)
     confirmed=u.CheckBox('Подтверждаю изменение системы на тестовом сервере',False)
@@ -142,7 +146,7 @@ def run(scenario, *, live=False, diagnostic_logs=False):
         if m=='bridge' and (not links or any(not x.startswith('vless://') or any(c.isspace() for c in x) for x in links)):
             raise ValueError('Для Bridge нужны VLESS-ссылки без пробелов')
         w=selected(warp) if m=='direct' else 'n'
-        cfg = dict(domain=d,user=user.edit_text,mode=m,links=links,fp=selected(fp),warp=w,scan=selected(scan),night=night.state,proxy=proxy.state,bot=bot.state,f2b=f2b.state,migrate=migrate.state)
+        cfg = dict(domain=d,user=user.edit_text,mode=m,links=links,fp=selected(fp),warp=w,scan=selected(scan),night=night.state,proxy=proxy.state,bot=bot.state,f2b=f2b.state,oxidns=oxidns.state,migrate=migrate.state)
         if bot.state and not later.state:
             cfg.update(bot_now=True, bot_token=token.edit_text, bot_admin=admin.edit_text)
         return cfg
@@ -184,7 +188,7 @@ def run(scenario, *, live=False, diagnostic_logs=False):
                     if not live:
                         rows.append(text('Preview без сети. Используйте вымышленные данные.', 'title'))
                     rows.extend([field(token, 'bot_token'), field(admin, 'bot_admin')])
-            return rows+[u.Divider(),field(proxy,'proxy'),text('   Отдельный прокси для Telegram','muted'),u.Divider(),field(f2b,'f2b'),text('   Защита SSH; недавние ошибки входа могут вызвать бан','muted'),u.Divider(),text('[ ] AI Guardian — недоступен','muted'),text('[ ] AI Assistant [BETA] — недоступен','muted')]
+            return rows+[u.Divider(),field(proxy,'proxy'),text('   Отдельный прокси для Telegram','muted'),u.Divider(),field(oxidns,'oxidns'),text('   DoH через HTTPS 443 · Cloudflare + Google','muted'),u.Divider(),field(f2b,'f2b'),text('   Защита SSH; недавние ошибки входа могут вызвать бан','muted'),u.Divider(),text('[ ] AI Guardian — недоступен','muted'),text('[ ] AI Assistant [BETA] — недоступен','muted')]
         cfg=config()
         return [text(summary(cfg)),u.Divider(),text('LOCAL TEST: реальная установка изменит систему. Отмена не откатывает изменения.' if live else 'PREVIEW: реальная установка не выполняется.','error' if live else 'ok')]+([text('Диагностика: вывод может содержать секреты. Не публикуйте лог.','error')] if diagnostic_logs else [])+([field(confirmed,'confirmed')] if live else [])
     walker=u.SimpleFocusListWalker([])

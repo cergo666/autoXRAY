@@ -19,11 +19,11 @@ STAGES = {
     45: 'Подготовка дополнительных компонентов', 50: 'Установка Xray',
     65: 'Настройка Nginx и TLS', 78: 'Настройка состояния',
     82: 'Настройка Telegram Proxy', 88: 'Настройка WARP',
-    94: 'Применение конфигурации', 97: 'Настройка Telegram Bot',
+    94: 'Применение конфигурации', 95: 'Настройка OxiDNS', 97: 'Настройка Telegram Bot',
     99: 'Вывод результата',
 }
 SKIPPED = {45: 'Пропущено — Fail2ban SSH', 82: 'Пропущено — Telegram Proxy',
-           88: 'Пропущено — WARP', 97: 'Пропущено — Telegram Bot'}
+           88: 'Пропущено — WARP', 95: 'Пропущено — OxiDNS', 97: 'Пропущено — Telegram Bot'}
 EVENTS = {f'####{n}####Установка autoXRAY####{label}####'.encode(): (n, label)
           for stages in (STAGES, SKIPPED) for n, label in stages.items()}
 MAX_EVENTS = 65536

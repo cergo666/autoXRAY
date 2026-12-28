@@ -171,6 +171,7 @@ def warning_help(code, *, warp):
         'warp_nightly': 'Не удалось настроить ночную проверку WARP. Проверьте autoxray warp status.',
         'warp_connect': 'WARP не подключён; повторите позже: autoxray warp ' + ('ru on' if warp == 'ru' else 'on'),
         'cron_setup': 'Не удалось настроить задачи cron. Проверьте autoxray doctor.',
+        'oxidns_setup': 'Проверьте OxiDNS: autoxray modules status oxidns',
         'bot_setup': 'Бот не настроен; повторите: autoxray bot setup.',
         'bot_deferred': 'Настройка Telegram-бота отложена; выполните autoxray bot setup.',
         'fail2ban_unavailable': 'Fail2ban не активен; существующая настройка сохранена.',
@@ -235,6 +236,7 @@ def print_post_install_help():
   autoxray doctor                           диагностика
   autoxray bot setup                        настройка Telegram-бота
   autoxray firewall                         файрвол (по желанию)
+  autoxray dns url                           личная ссылка установленного DoH
   autoxray modules                          состояние модулей
 
 После настройки бота, в личном чате администратора:

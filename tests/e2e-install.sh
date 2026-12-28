@@ -138,6 +138,46 @@ if [[ $scenario == fresh ]]; then
         grep -qx '####82####Установка autoXRAY####Пропущено — Telegram Proxy####' /tmp/install.events &&
         jq -e --arg link "$paused" '.telegram == {enabled:false, link:"", paused_link:$link}' "$state" >/dev/null &&
         pass "Переустановка завершена, пауза и ссылка сохранены" || fail "Нарушена переустановка с прокси на паузе"
+
+    check "OxiDNS: внешний YAML 0640 доступен группе после замены и отката" \
+        env AX_TEST_OX_GROUP=1 bash /opt/autoxray/tests/test-oxidns-settings.sh
+
+    step "OxiDNS: запрос через Xray и nginx после повторного render"
+    # Local HTTP fixture only. No public resolver or release downloads.
+    python3 - <<'PY' &
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != '/dns-query?dns=test':
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'doh-ok')
+    def do_POST(self):
+        if self.path != '/dns-query' or self.rfile.read(int(self.headers.get('Content-Length', 0))) != b'test':
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'doh-post-ok')
+HTTPServer(('127.0.0.1', 8053), Handler).serve_forever()
+PY
+    doh_pid=$!
+    jq --arg key "$(openssl rand -hex 24)" '.oxidns={mode:"managed",enabled:true,token:$key}' "$state" > /tmp/with-dns.json || exit 1
+    cat /tmp/with-dns.json > "$state" || exit 1
+    check "OxiDNS: render" autoxray render
+    url=$(autoxray dns url)
+    check "OxiDNS: повторный render" autoxray render
+    if [[ $url == "https://$DOMAIN/resolve/"* && $url == "$(autoxray dns url)" ]] &&
+        [[ $(curl -fsS --retry 4 --retry-all-errors --retry-delay 1 --max-time 5 "$url?dns=test") == doh-ok ]] &&
+        [[ $(curl -fsS --max-time 5 -H 'Content-Type: application/dns-message' --data-binary test "$url") == doh-post-ok ]]; then
+        pass "OxiDNS: адрес сохранён, GET и POST дошли до локального backend"
+    else
+        fail "OxiDNS: ошибка маршрута DoH"
+    fi
+    kill "$doh_pid" 2>/dev/null || true
+    wait "$doh_pid" 2>/dev/null || true
 fi
 
 finish

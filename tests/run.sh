@@ -18,7 +18,7 @@ suite() { # имя -> запуск набора
     migrate) run "e2e-install.sh migrate" ;;
     verify)  run "e2e-install.sh verify" ;;
     supply-chain) run e2e-supply-chain.sh ;;
-    unit)    PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-help.py && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-live.py && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-preview.py && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-install-runner.py && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-install-result.py && bash tests/test-install-result.sh && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-install-config.py && bash tests/test-install-progress.sh && bash tests/unit.sh && bash tests/test-modules.sh && bash tests/test-module-menu.sh && bash tests/test-bot-self-update.sh && bash tests/test-fail2ban.sh && bash "$(dirname "$0")/test-server-rules.sh" ;;
+    unit)    PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-help.py && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-live.py && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-preview.py && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-install-runner.py && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-install-result.py && bash tests/test-install-result.sh && PYTHONDONTWRITEBYTECODE=1 python3 tests/test-tui-install-config.py && bash tests/test-install-progress.sh && bash tests/unit.sh && bash tests/test-modules.sh && bash tests/test-oxidns.sh && bash tests/test-oxidns-settings.sh && bash tests/test-module-menu.sh && bash tests/test-bot-self-update.sh && bash tests/test-fail2ban.sh && bash "$(dirname "$0")/test-server-rules.sh" ;;
   esac
 }
 
