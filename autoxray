@@ -5955,33 +5955,208 @@ ox_fetch() {
   tar -xOzf "$dir/full.tgz" -- "$member" > "$dir/oxidns" && [[ -s $dir/oxidns ]]
 }
 
+# Compact selection is carried by the keyboard. No URL or secret in callbacks.
+OX_EXTERNAL_CONFIG=/etc/oxidns/config.yaml
+OX_PROFILE_FILE=/etc/autoxray/oxidns-upstream.json
+OX_NAMES=('Cloudflare' 'Google' 'Quad9 Secure' 'AdGuard DNS' 'Свой DoH')
+OX_HOSTS=(cloudflare-dns.com dns.google dns.quad9.net dns.adguard-dns.com)
+OX_IPS=(1.1.1.1 8.8.8.8 9.9.9.9 94.140.14.14)
+
+ox_custom() {
+  [[ -f $OX_PROFILE_FILE && ! -L $OX_PROFILE_FILE ]] || return 1
+  [[ $(stat -c '%u:%a' "$OX_PROFILE_FILE") == 0:600 ]] || return 1
+  jq -ser 'select(length==1) | .[0] |
+    select(.url | type=="string" and length<=240 and test("\\Ahttps://[a-zA-Z0-9.-]+/[a-zA-Z0-9._~/-]+\\z")) |
+    select(.ip | type=="string" and test("\\A([0-9]{1,3}\\.){3}[0-9]{1,3}\\z") and
+      (split(".")|all(.[]; tonumber<=255))) |
+    "        - addr: " + (.url|@json) + "\n          dial_addr: " + (.ip|@json)' "$OX_PROFILE_FILE"
+}
+
+ox_valid() {
+  [[ $1 =~ ^([1-9]|[12][0-9]|3[01])-(1024|4096|8192|16384)-([1-4])$ ]] || return 1
+  local mask=${1%%-*} parallel=${1##*-} count=0 i
+  for i in {0..4}; do
+    if ((mask & (1<<i))); then count=$((count+1)); fi
+  done
+  (( parallel <= count ))
+}
+
+ox_describe() {
+  ox_valid "$1" || return 1
+  local mask cache parallel i names=''
+  IFS=- read -r mask cache parallel <<<"$1"
+  for i in {0..4}; do
+    if ((mask & (1<<i))); then names+="${names:+ + }${OX_NAMES[i]}"; fi
+  done
+  printf '%s · кэш %s · параллельно %s' "$names" "$cache" "$parallel"
+}
+
+ox_upstreams() {
+  local mask=$1 i
+  for i in {0..3}; do
+    if ((mask & (1<<i))); then
+      printf '        - addr: "https://%s/dns-query"\n          dial_addr: "%s"\n' "${OX_HOSTS[i]}" "${OX_IPS[i]}"
+    fi
+  done
+  if ((mask & 16)); then ox_custom || return 1; fi
+}
+
+ox_current() {
+  local value
+  value=$(jq -er '.oxidns | select(.enabled==true and
+    (.mode=="managed" or (.mode=="external" and .allow_settings==true))) |
+    (.settings // "3-4096-2") | strings' "$STATE") || return 1
+  ox_valid "$value" && echo "$value"
+}
+
+ox_revision() {
+  # Reject old keyboards after a change, including local profile edits.
+  local state profile=''
+  state=$(jq -ce '.oxidns | {mode,enabled,settings,revision,allow_settings}' "$STATE") || return 1
+  profile=$(ox_custom 2>/dev/null) || profile=''
+  printf '%s\n%s' "$state" "$profile" | sha256sum | cut -c1-16
+}
+
+ox_parse_draft() {
+  [[ $1 =~ ^dns-([0-9a-f]{16})-([0-9-]+)$ ]] || return 1
+  local rev=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+  ox_valid "$value" && [[ $rev == "$(ox_revision)" ]] || return 1
+  if (( ${value%%-*} & 16 )); then ox_custom >/dev/null || return 1; fi
+  echo "$value"
+}
+
+ox_can_apply() {
+  local current proposed
+  current=$(ox_current) && proposed=$(ox_parse_draft "$1") && [[ $current != "$proposed" ]]
+}
+
+ox_editor() {
+  local chat=$1 mid=$2 op=$3 current value rev mask cache parallel i mark next count n kb text
+  local -a buttons=()
+  current=$(ox_current) || return 1
+  if [[ $op == open ]]; then op="dns-$(ox_revision)-$current"; fi
+  value=$(ox_parse_draft "$op") || return 1
+  rev=${op%-"$value"}
+  IFS=- read -r mask cache parallel <<<"$value"
+  text=$(printf '<b>Настройки OxiDNS</b>\nСейчас: %s\nВыбрано: %s\n\nОтметьте один или несколько серверов. Цифры ниже — размер кэша в записях, × — число одновременных запросов. При смешивании серверов фильтрация может отличаться.' "$(ox_describe "$current")" "$(ox_describe "$value")")
+  for i in {0..4}; do
+    if ((i==4)) && ! ox_custom >/dev/null 2>&1; then continue; fi
+    mark='▫️'
+    if ((mask & (1<<i))); then mark='✅'; fi
+    next=$((mask ^ (1<<i)))
+    if ((next==0)); then next=$mask; fi
+    n=$parallel
+    while ((n>1)) && ! ox_valid "$next-$cache-$n"; do n=$((n-1)); done
+    buttons+=("$(module_button "$mark ${OX_NAMES[i]}" "mod:dns:$rev-$next-$cache-$n")")
+  done
+  local -a row=()
+  for i in 1024 4096 8192 16384; do
+    mark=''; if [[ $cache == "$i" ]]; then mark='✓ '; fi
+    row+=("$(module_button "$mark$i" "mod:dns:$rev-$mask-$i-$parallel")")
+  done
+  buttons+=("$(printf '%s\n' "${row[@]}" | jq -sc add)")
+  row=()
+  for count in {1..4}; do
+    ox_valid "$mask-$cache-$count" || continue
+    mark=''; if [[ $parallel == "$count" ]]; then mark='✓ '; fi
+    row+=("$(module_button "$mark×$count" "mod:dns:$rev-$mask-$cache-$count")")
+  done
+  buttons+=("$(printf '%s\n' "${row[@]}" | jq -sc add)")
+  if [[ $current != "$value" ]]; then
+    buttons+=("$(module_button 'Применить…' "mod:ask:oxidns:$op")")
+  fi
+  buttons+=("$(module_button 'По умолчанию' "mod:dns:$rev-3-4096-2")" "$(module_button '‹ Назад без сохранения' mod:view:oxidns)")
+  kb=$(printf '%s\n' "${buttons[@]}" | jq -sc '{inline_keyboard:.}') || return 1
+  tg_edit "$chat" "$mid" "$text" "$kb" || true
+}
+
+ox_match_config() {
+  local file=$1
+  [[ -f $file && ! -L $file ]] && ox_config "$2" "$3" | cmp -s - "$file"
+}
+
+ox_allow_settings() {
+  need_root
+  [[ $DRY != 1 && $EUID -eq 0 && $(st '.oxidns.mode') == external ]] || return 1
+  ox_settings_permission "$1"
+}
+
+ox_settings_permission() {
+  if [[ $1 == allow-settings ]]; then
+    ox_match_config "$OX_EXTERNAL_CONFIG" "$(st '.oxidns.settings // "3-4096-2"')" external ||
+      { warn 'Внешний YAML отличается от поддерживаемого шаблона. Ничего не изменено.'; return 1; }
+    st_edit '.oxidns.allow_settings=true' || return 1
+    ok 'В Telegram разрешено изменение upstream и кэша внешней службы.'
+  else
+    st_edit 'del(.oxidns.allow_settings)' || return 1
+    ok 'Изменение настроек внешней службы через Telegram запрещено.'
+  fi
+}
+
+ox_restart_checked() {
+  local attempt
+  systemctl restart "$1" || return 1
+  for attempt in {1..5}; do
+    if systemctl is-active --quiet "$1" && ox_probe; then return 0; fi
+    if ((attempt<5)); then sleep 1; fi
+  done
+  return 1
+}
+
+# Called under the maintenance and state locks. Never overwrite a modified YAML.
+ox_save_settings() { (
+  local op=$1 value current mode target unit backup permissions
+  ox_can_apply "$op" || return 1
+  current=$(ox_current) && value=$(ox_parse_draft "$op") && mode=$(st '.oxidns.mode') || return 1
+  target=$OX_DIR/config.yaml
+  unit=autoxray-oxidns.service
+  if [[ $mode == external ]]; then target=$OX_EXTERNAL_CONFIG; unit=oxidns.service; fi
+  ox_match_config "$target" "$current" "$mode" || return 77
+  systemctl is-active --quiet "$unit" || return 1
+  permissions=$(stat -c %a "$target") || return 1
+  backup=$(mktemp -- "${target%/*}/.oxidns-old.XXXXXXXX") || return 1
+  if ! cp -p -- "$target" "$backup"; then rm -f -- "$backup"; return 1; fi
+  if ! write_generated_file "$target" "$permissions" ox_config "$value" "$mode"; then
+    rm -f -- "$backup"; return 1
+  fi
+  if ox_restart_checked "$unit" &&
+      (st_edit --arg v "$value" '.oxidns.settings=$v | .oxidns.revision=((.oxidns.revision // 0)+1)'); then
+    rm -f -- "$backup"
+    return 0
+  fi
+  mv -fT -- "$backup" "$target" && ox_restart_checked "$unit" || return 76
+  return 78
+); }
+
 ox_config() {
-  cat <<'YAML'
+  local settings=${1:-3-4096-2} mode=${2:-managed} mask cache parallel upstreams level=warn json=false
+  ox_valid "$settings" || return 1
+  IFS=- read -r mask cache parallel <<<"$settings"
+  upstreams=$(ox_upstreams "$mask") || return 1
+  if [[ $mode == external ]]; then level=info; json=true; fi
+  cat <<YAML
 log:
-  level: warn
+  level: $level
 
 plugins:
   - tag: cache
     type: cache
     args:
-      size: 4096
+      size: $cache
       short_circuit: true
 
   - tag: forward
     type: forward
     args:
-      concurrent: 2
+      concurrent: $parallel
       upstreams:
-        - addr: "https://cloudflare-dns.com/dns-query"
-          dial_addr: "1.1.1.1"
-        - addr: "https://dns.google/dns-query"
-          dial_addr: "8.8.8.8"
+$upstreams
 
   - tag: main
     type: sequence
     args:
-      - exec: "$cache"
-      - exec: "$forward"
+      - exec: "\$cache"
+      - exec: "\$forward"
       - exec: accept
 
   - tag: udp
@@ -6004,7 +6179,7 @@ plugins:
       entries:
         - path: "/dns-query"
           exec: main
-          json_api: false
+          json_api: $json
 YAML
 }
 
@@ -6492,6 +6667,10 @@ module_remote_actions() {
 
 module_operation_name() {
   case "$1/$2" in
+    oxidns/dns-*)
+      local value
+      value=$(ox_parse_draft "$2") || return 1
+      printf 'Изменить DNS — %s\n' "$(ox_describe "$value")" ;;
     oxidns/install) echo 'Установить OxiDNS' ;;
     oxidns/rotate) echo 'Сменить секретный адрес DoH' ;;
     oxidns/enable) echo 'Включить DoH' ;;
@@ -6506,6 +6685,7 @@ module_operation_name() {
 }
 
 module_can_run() {
+  if [[ $1 == oxidns && $2 == dns-* ]]; then ox_can_apply "$2"; return; fi
   module_operation_name "$1" "$2" >/dev/null && module_remote_actions "$1" | grep -Fxq -- "$2"
 }
 
@@ -6536,8 +6716,13 @@ bot_modules_show() {
       if [[ $status == configured_enabled ]]; then
         module_rows+=("$(module_button '🔗 Получить ссылку DoH' mod:link:oxidns)")
       fi
-      if [[ $(st '.oxidns.mode') == external ]]; then
-        text+=$'\nВнешняя служба. Управляется только маршрут DoH в nginx.'
+      local dns_settings
+      if dns_settings=$(ox_current); then
+        text+=$(printf '\n%s' "$(ox_describe "$dns_settings")")
+        module_rows+=("$(module_button '⚙ Настройки DNS' mod:dns:open)")
+      fi
+      if [[ $(st '.oxidns.mode') == external && $(st '.oxidns.allow_settings') != true ]]; then
+        text+=$'\nВнешняя служба. Для разрешения настройки по SSH: autoxray dns allow-settings --yes'
       else
         text+=$'\nЛокальный DNS и DoH на HTTPS 443. Ссылка по кнопке или через SSH: autoxray dns url'
       fi
@@ -6592,16 +6777,19 @@ bot_module_callback() {
   local chat=$1 mid=$2 data=$3 id op label nonce kb choice pair warning
   bot_update_admin "$chat" || return 0
   [[ $mid =~ ^[1-9][0-9]{0,19}$ ]] || return 0
-  if [[ $data == mod:link:oxidns ]]; then
+  if [[ $data == mod:dns:* ]]; then
+    ox_editor "$chat" "$mid" "${data#mod:dns:}" || bot_modules_show "$chat" "$mid" oxidns
+  elif [[ $data == mod:link:oxidns ]]; then
     ox_send_url "$chat" || tg_send "$chat" 'Ссылка недоступна. Проверьте OxiDNS и autoxray dns url.'
   elif [[ $data =~ ^mod:view:([a-z0-9-]+)$ ]]; then
     bot_modules_show "$chat" "$mid" "${BASH_REMATCH[1]}"
-  elif [[ $data =~ ^mod:ask:([a-z0-9-]+):([a-z]+)$ ]]; then
+  elif [[ $data =~ ^mod:ask:([a-z0-9-]+):([a-z]+|dns-[0-9a-f]{16}-[0-9-]+)$ ]]; then
     id=${BASH_REMATCH[1]} op=${BASH_REMATCH[2]}
     module_can_run "$id" "$op" || { bot_modules_show "$chat" "$mid"; return; }
     label=$(module_operation_name "$id" "$op") || return 1
     warning='Соединения через прокси могут прерваться.'
     if [[ $id == oxidns ]]; then warning='Изменится доступность DoH. Проверьте DNS клиентов.'; fi
+    if [[ $id/$op == oxidns/dns-* ]]; then warning='Служба перезапустится, кэш очистится. Адрес DoH сохранится.'; fi
     if [[ $id/$op == oxidns/rotate ]]; then warning='Старый адрес перестанет работать. Новый адрес доступен в карточке OxiDNS.'; fi
     if [[ $id == fail2ban ]]; then warning='Недавние ошибки SSH могут привести к бану. Проверьте доступ к консоли VPS.'; fi
     nonce=$(module_ticket issue "$chat" "$mid" "$id" "$op") || { tg_send "$chat" 'Не удалось создать подтверждение.'; return; }
@@ -6626,6 +6814,7 @@ bot_module_apply() {
   local chat=$1 id=$2 op=$3
   bot_update_admin "$chat" && module_can_run "$id" "$op" || return 1
   case "$id/$op" in
+    oxidns/dns-*) locked ox_save_settings "$op" ;;
     oxidns/install|oxidns/enable|oxidns/disable|oxidns/rotate) ox_change "$op" ;;
     fail2ban/install) module_install "$id" ;;
     telegram-proxy/provision) module_provision "$id" ;;
@@ -6642,12 +6831,19 @@ bot_module_worker() {
 
 bot_module_job() {
   local chat=$1 id=$2 op=$3 label rc=0 msg
-  label=$(module_operation_name "$id" "$op") && bot_update_admin "$chat" || return 1
+  bot_update_admin "$chat" || return 1
+  if ! label=$(module_operation_name "$id" "$op"); then
+    if [[ $id/$op == oxidns/dns-* ]]; then tg_send "$chat" 'Настройки устарели. Откройте /modules заново.'; fi
+    return 1
+  fi
   export DEBIAN_FRONTEND=noninteractive
   with_update_lock bot_module_apply "$chat" "$id" "$op" </dev/null >/dev/null 2>&1 || rc=$?
   bot_update_admin "$chat" || return 1
   case $rc in
     0) msg="✅ $label — выполнено." ;;
+    76) msg='⚠️ Восстановление DNS не подтверждено. Проверьте конфигурацию и службу по SSH.' ;;
+    77) msg='⚠️ YAML отличается от ожидаемого. Файл сохранён без изменений. Проверьте его по SSH.' ;;
+    78) msg='⚠️ Не удалось применить настройки DNS. Прежняя конфигурация восстановлена, проверка DoH прошла.' ;;
     75) msg='Другая операция обслуживания уже выполняется.' ;;
     *) msg="⚠️ $label — ошибка или состояние изменилось. Проверьте autoxray doctor." ;;
   esac
@@ -9656,6 +9852,7 @@ usage() {
   echo -e "  ${C}autoxray fail2ban${N} status|stats|report|web|ban|unban|ignore|notify   ${D}статистика, отчёт и защита SSH/404/SNI${N}"
   echo -e "  ${C}autoxray hop${N} on [20000-30000]|off|status   ${D}Hysteria2 меняет UDP-порты (port hopping)${N}"
   echo -e "  ${C}autoxray argo${N} status|host <домен>|quick on|token <T> <домен>|off   ${D}резервный Cloudflare CDN / Argo${N}"
+  echo -e "  ${C}autoxray dns${N} allow-settings|deny-settings --yes  ${D}доступ к настройкам внешнего OxiDNS через Telegram${N}"
   echo -e "  ${C}autoxray dns${N} url | rotate --yes | adopt --yes  ${D}адрес DoH или подключение существующего oxidns.inc${N}"
   echo -e "  ${C}autoxray modules${N} [list|status ID|health ID|actions ID|install ID --yes|update ID --yes|provision ID --yes|enable ID --yes|disable ID --yes]   ${D}дополнительные компоненты${N}"
   echo -e "${H}Обслуживание${N}"
@@ -9688,8 +9885,11 @@ main() {
     dns)
       case "$*" in
         url) ox_url || die 'Проверьте состояние OxiDNS и маршрут /resolve/ в nginx.' ;;
+        'allow-settings --yes'|'deny-settings --yes')
+          [[ $# == 2 && $DRY != 1 && $EUID -eq 0 ]] || return 1
+          with_update_lock locked ox_allow_settings "$1" ;;
         'adopt --yes'|'rotate --yes') need_root; with_update_lock ox_change "$1" ;;
-        *) die 'Использование: autoxray dns url | rotate --yes | adopt --yes' ;;
+        *) die 'Использование: autoxray dns url | rotate --yes | adopt --yes | allow-settings --yes | deny-settings --yes' ;;
       esac ;;
     modules)      cmd_modules "$@" ;;
     init)         cmd_init "$@" ;;
