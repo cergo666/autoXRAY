@@ -67,9 +67,27 @@ def demo_steps(cfg):
         if cfg[key]: steps.append('Установка '+title)
     return steps + ['Проверка служб']
 
+def summary(cfg):
+    bridge = cfg['mode'] == 'bridge'
+    mode = 'Bridge — сервер-мост' if bridge else 'Direct — самостоятельный сервер'
+    warp = {'n': 'Выключен', 'y': 'Включён', 'ru': 'Включён, включая российские сайты'}
+    lines = [f"Домен: {cfg['domain']}", f"Пользователь: {cfg['user']}", f"Режим: {mode}"]
+    if bridge:
+        lines.append(f"Узлов Bridge: {len(cfg['links'])}")
+    lines.append("TLS fingerprint: " + cfg['fp'])
+    lines.append("WARP: " + ('Недоступен в Bridge' if bridge else warp[cfg['warp']]))
+    lines.append("Telegram Bot: " + ('Настройка после установки' if cfg['bot'] else 'Пропустить'))
+    for key, title in [('proxy', 'Telegram Proxy'), ('f2b', 'Fail2ban SSH')]:
+        lines.append(title + (': Установить' if cfg[key] else ': Пропустить'))
+    lines.append("Миграция: " + ('Симуляция в Preview' if cfg['migrate'] else 'Отключена'))
+    return '\n'.join(lines)
+
+
 def run(scenario, *, live=False, diagnostic_logs=False):
     if live:
         preflight()
+    from tui_progress import check_dependencies
+    check_dependencies()
     import urwid as u
     root = Path(__file__).resolve().parent
     logo = root / 'tui_logo.txt'
@@ -91,7 +109,7 @@ def run(scenario, *, live=False, diagnostic_logs=False):
     proxy=u.CheckBox('Telegram Proxy (TeleMT / tproxy-server)',False)
     bot=u.CheckBox('Telegram Bot — настройка после установки',False)
     f2b=u.CheckBox('Fail2ban SSH',False)
-    migrate=u.CheckBox('Разрешить миграцию старой установки',not live)
+    migrate=u.CheckBox('Смоделировать миграцию (только Preview)', False)
     confirmed=u.CheckBox('Подтверждаю изменение системы на тестовом сервере',False)
     error=u.Text('')
     result={}
@@ -149,8 +167,7 @@ def run(scenario, *, live=False, diagnostic_logs=False):
         if page==2:
             return [text('Необязательные компоненты. Space / Enter — выбрать.','muted'),u.Divider(),field(bot,'bot'),text('   Управление сервером через Telegram','muted'),u.Divider(),field(proxy,'proxy'),text('   Отдельный прокси для Telegram','muted'),u.Divider(),field(f2b,'f2b'),text('   Защита SSH; недавние ошибки входа могут вызвать бан','muted'),u.Divider(),text('[ ] AI Guardian — недоступен','muted'),text('[ ] AI Assistant [BETA] — недоступен','muted')]
         cfg=config()
-        yn=lambda v: 'Да' if v else 'Нет'
-        return [text(f'Домен: {cfg["domain"]}\nПользователь: {cfg["user"]}\nРежим: {cfg["mode"]}\nУзлов Bridge: {len(cfg["links"])}\nFingerprint: {cfg["fp"]}\nWARP: {cfg["warp"]}\nTelegram Bot: {yn(cfg["bot"])}\nTelegram Proxy: {yn(cfg["proxy"])}\nFail2ban: {yn(cfg["f2b"])}\nМиграция: {yn(cfg["migrate"])}'),u.Divider(),text('LOCAL TEST: реальная установка изменит систему. Отмена не откатывает изменения.' if live else 'PREVIEW: реальная установка не выполняется.','error' if live else 'ok')]+([text('Диагностика: вывод может содержать секреты. Не публикуйте лог.','error')] if diagnostic_logs else [])+([field(confirmed,'confirmed')] if live else [])
+        return [text(summary(cfg)),u.Divider(),text('LOCAL TEST: реальная установка изменит систему. Отмена не откатывает изменения.' if live else 'PREVIEW: реальная установка не выполняется.','error' if live else 'ok')]+([text('Диагностика: вывод может содержать секреты. Не публикуйте лог.','error')] if diagnostic_logs else [])+([field(confirmed,'confirmed')] if live else [])
     walker=u.SimpleFocusListWalker([])
     form=u.ListBox(walker)
     header=u.Pile([])

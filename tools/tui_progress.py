@@ -102,6 +102,19 @@ def prepare_engine(source, target):
         (target / name).write_bytes(data)
 
 
+def check_dependencies():
+    try:
+        import urwid
+        spec = importlib.util.find_spec('cli_progress')
+        if not spec or not spec.origin or not hasattr(urwid, 'MainLoop'):
+            raise ImportError
+        with tempfile.TemporaryDirectory(prefix='autoxray-check-') as tmp:
+            prepare_engine(Path(spec.origin).parent, Path(tmp) / 'cli_progress')
+    except (ImportError, OSError, SyntaxError, ValueError) as exc:
+        raise ValueError('Проверьте Urwid и cli_progress 3.0.6. Из корня проекта выполните '
+                         'bash install.sh --tui-setup, затем bash install.sh --tui') from exc
+
+
 def main():
     spec = importlib.util.find_spec('cli_progress')
     if spec is None or spec.origin is None:

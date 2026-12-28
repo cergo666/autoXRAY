@@ -28,10 +28,33 @@ die() { echo -e "${RED}❌ $*${NC}" >&2; exit 1; }
 
 INSTALL_UI=auto
 case ${1:-} in
+    --tui|--tui-setup)
+        action=$1
+        shift
+        [[ -n ${BASH_SOURCE[0]:-} ]] || die "Для TUI нужна локальная копия проекта."
+        root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+        [[ -f $root/tools/tui_installer.py ]] || die "Нет tools/tui_installer.py. Запустите из полной копии проекта."
+        venv="${HOME:?}/.local/share/autoxray/tui-3.0.6"
+        if (( EUID == 0 )); then venv=/root/.local/share/autoxray/tui-3.0.6; fi
+        if [[ $action == --tui-setup ]]; then
+            [[ $# -eq 0 ]] || die "Использование: bash install.sh --tui-setup"
+            umask 077
+            python3 -m venv "$venv" || die "Установите python3 и python3-venv, затем повторите настройку."
+            "$venv/bin/python" -m pip install --only-binary=:all: --require-hashes -r "$root/tools/tui-requirements.txt" || die "Не удалось установить зависимости TUI."
+            (cd "$root/tools" && "$venv/bin/python" -B -c 'from tui_progress import check_dependencies; check_dependencies()') || die "Проверка TUI не пройдена."
+            echo "Готово. Для предпросмотра выполните bash install.sh --tui"
+            exit 0
+        fi
+        py=python3
+        if [[ -x $venv/bin/python ]]; then py=$venv/bin/python; fi
+        command -v "$py" >/dev/null || die "Установите python3 и python3-venv."
+        exec "$py" -B "$root/tools/tui_installer.py" "$@"
+        ;;
     --wizard) INSTALL_UI=wizard; shift ;;
     --plain) INSTALL_UI=plain; shift ;;
     --help|-h)
         echo "Использование: bash install.sh [--wizard|--plain] [домен [vless://узел ...]]"
+        echo "Локальная копия: bash install.sh --tui-setup | --tui [--install-local]"
         exit 0 ;;
 esac
 if [[ $INSTALL_UI == auto ]]; then
@@ -467,7 +490,11 @@ elif [ "$INIT_MODE" = direct ] && [ -f /usr/local/etc/xray/config.json ] \
     fi
 fi
 if [ "$REUSE" != true ]; then
-    install_progress 45 "Подготовка дополнительных компонентов"
+    if [[ ${AX_FAIL2BAN:-} =~ ^[Nn]$ ]]; then
+        install_progress 45 "Пропущено — Fail2ban SSH"
+    else
+        install_progress 45 "Подготовка дополнительных компонентов"
+    fi
     autoxray modules bootstrap fail2ban || die "Не удалось подготовить защиту SSH."
     AUTH_PATHS=(
         "/api/v1/authenticate" "/api/auth/login" "/auth/session" "/v2/login"
@@ -610,7 +637,11 @@ fi
 # Telegram Web Proxy
 # ==========================================
 install_stage "5/6" "Службы, WARP и подписки"
-install_progress 82 "Настройка Telegram Proxy"
+if [[ $INSTALL_MTP != true ]]; then
+    install_progress 82 "Пропущено — Telegram Proxy"
+else
+    install_progress 82 "Настройка Telegram Proxy"
+fi
 if [ "$INSTALL_MTP" = true ]; then
     echo -e "\n\n${GRN}Устанавливаем Telegram Web Proxy ${NC}"
     autoxray modules provision telegram-proxy --yes || die "Не удалось настроить Telegram Web Proxy."
@@ -621,7 +652,11 @@ fi
 # ==========================================
 # WARP, конфиг Xray, подписки, учёт трафика
 # ==========================================
-install_progress 88 "Настройка WARP"
+if [[ $WARP_MODE == off ]]; then
+    install_progress 88 "Пропущено — WARP"
+else
+    install_progress 88 "Настройка WARP"
+fi
 if [ "$WARP_MODE" != off ]; then
     autoxray warp depth "$WARP_DEPTH" || install_warning warp_depth "Не удалось настроить глубину сканирования WARP."
     autoxray warp nightly "$WARP_NIGHTLY" || install_warning warp_nightly "Не удалось настроить ночную проверку WARP."
@@ -639,7 +674,11 @@ autoxray setup-cron || install_warning cron_setup "Не удалось наст�
 # ==========================================
 # Telegram-бот администратора (по желанию)
 # ==========================================
-install_progress 97 "Настройка Telegram Bot"
+if [[ -z $AX_BOT_TOKEN && ( ! -t 0 || -n $AX_NO_BOT ) ]]; then
+    install_progress 97 "Пропущено — Telegram Bot"
+else
+    install_progress 97 "Настройка Telegram Bot"
+fi
 if [ -n "$AX_BOT_TOKEN" ]; then
     autoxray modules provision telegram-bot --yes || install_warning bot_setup "Бот не настроен, повторите: autoxray bot setup"
 elif [ -t 0 ] && [ -z "$AX_NO_BOT" ]; then

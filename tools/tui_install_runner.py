@@ -22,8 +22,10 @@ STAGES = {
     94: 'Применение конфигурации', 97: 'Настройка Telegram Bot',
     99: 'Вывод результата',
 }
-EVENTS = {f'####{n}####Установка autoXRAY####{label}####'.encode(): n
-          for n, label in STAGES.items()}
+SKIPPED = {45: 'Пропущено — Fail2ban SSH', 82: 'Пропущено — Telegram Proxy',
+           88: 'Пропущено — WARP', 97: 'Пропущено — Telegram Bot'}
+EVENTS = {f'####{n}####Установка autoXRAY####{label}####'.encode(): (n, label)
+          for stages in (STAGES, SKIPPED) for n, label in stages.items()}
 MAX_EVENTS = 65536
 
 
@@ -211,10 +213,10 @@ def _read_events(process, fd, on_progress, bot_deferred, cancel_requested,
                     lines = pending.split(b'\n')
                     pending = lines.pop()
                     for line in lines:
-                        n = EVENTS.get(line)
-                        if n is not None and n > last and not records:
-                            last = n
-                            updates.append(n)
+                        event = EVENTS.get(line)
+                        if event is not None and event[0] > last and not records:
+                            last = event[0]
+                            updates.append(event)
                         elif line.startswith(PREFIX.encode()) and not records:
                             records.append(line.decode('ascii'))
                         else:
@@ -223,8 +225,10 @@ def _read_events(process, fd, on_progress, bot_deferred, cancel_requested,
             except (OSError, UnicodeError):
                 bad = True
         if on_progress is not None:
-            for n in updates:
-                on_progress(n, STAGES[n])
+            for n, label in updates:
+                if n == 97 and bot_deferred and label == SKIPPED[97]:
+                    label = "Telegram Bot — настройка после установки"
+                on_progress(n, label)
         if diagnostics is not None:
             diagnostics.drain(final=rc is not None)
         if rc is not None:

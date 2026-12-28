@@ -14,7 +14,7 @@ import tempfile
 import time
 
 from tui_install_config import build_request
-from tui_install_runner import STAGES, run_install
+from tui_install_runner import SKIPPED, STAGES, run_install
 
 SCENARIOS = ('completed', 'warnings', 'failed')
 WORKER = Path(__file__).resolve()
@@ -29,12 +29,11 @@ def fixture(scenario, delay):
     print('PRIVATE-FIXTURE-STDERR', file=sys.stderr)
     print('AX_INSTALL_RESULT=completed')
     for n, label in STAGES.items():
-        if n == 82 and os.environ['AX_TG'] == 'n':
-            continue
-        if n == 88 and os.environ['AX_WARP'] == 'n':
-            continue
-        if n == 97 and os.environ['AX_NO_BOT'] == '1':
-            continue
+        if ((n == 45 and os.environ['AX_FAIL2BAN'] == 'n') or
+                (n == 82 and os.environ['AX_TG'] == 'n') or
+                (n == 88 and os.environ['AX_WARP'] == 'n') or
+                (n == 97 and os.environ['AX_NO_BOT'] == '1')):
+            label = SKIPPED[n]
         emit(f'####{n}####Установка autoXRAY####{label}####')
         if scenario == 'failed' and n == 50:
             return 1

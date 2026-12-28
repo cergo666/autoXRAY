@@ -6,6 +6,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+from tui_installer import summary
+from tui_install_runner import SKIPPED, STAGES
 from tui_preview import launch_preview, run_preview
 
 BASE = dict(domain='vpn.example.com', user='main', mode='direct', links=[],
@@ -15,17 +17,29 @@ BASE = dict(domain='vpn.example.com', user='main', mode='direct', links=[],
 
 class PreviewTest(unittest.TestCase):
     def test_completed_and_skips(self):
-        seen = []
-        self.assertEqual(run_preview(BASE, delay=0, on_progress=lambda n, _: seen.append(n)),
-                         ('completed', ()))
-        self.assertEqual(seen, [0,5,20,25,30,35,45,50,65,78,94,99])
+        seen = {}
+        self.assertEqual(run_preview(BASE, delay=0, on_progress=seen.__setitem__), ('completed', ()))
+        self.assertEqual(seen, {**STAGES, **SKIPPED})
+        source = (Path(__file__).resolve().parents[1] / 'install.sh').read_text()
+        for n, label in SKIPPED.items():
+            self.assertIn(f'install_progress {n} "{label}"', source)
 
     def test_selected(self):
-        seen = []
-        self.assertEqual(run_preview(dict(BASE, proxy=True, warp='y'), delay=0,
-                                     on_progress=lambda n, _: seen.append(n)), ('completed', ()))
-        self.assertIn(82, seen)
-        self.assertIn(88, seen)
+        seen = {}
+        cfg = dict(BASE, proxy=True, warp='y', f2b=True, bot=True)
+        self.assertEqual(run_preview(cfg, delay=0, on_progress=seen.__setitem__),
+                         ('warnings', ('bot_deferred',)))
+        self.assertEqual(seen, {**STAGES, 97: 'Telegram Bot — настройка после установки'})
+
+    def test_summary(self):
+        direct = summary(dict(BASE, migrate=False))
+        self.assertNotIn('Узлов Bridge', direct)
+        self.assertIn('WARP: Выключен', direct)
+        self.assertIn('Миграция: Отключена', direct)
+        bridge = summary(dict(BASE, mode='bridge', links=['secret'], bot=True))
+        self.assertIn('Узлов Bridge: 1', bridge)
+        self.assertNotIn('secret', bridge)
+        self.assertIn('Недоступен в Bridge', bridge)
 
     def test_warnings_and_deferred(self):
         self.assertEqual(run_preview(dict(BASE, warp='y', bot=True), 'warnings', delay=0),

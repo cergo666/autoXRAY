@@ -15,7 +15,7 @@ export AX_XRAY_INSTALLER_SHA256
 if [ "$scenario" = verify ]; then
     step "install.sh: контрольные суммы релиза"
     export PATH=/opt/autoxray/tests/stubs:$PATH
-    rm -rf /tmp/rel/v9.9.9; mkdir -p /tmp/rel/v9.9.9; cp -r /opt/autoxray/autoxray /opt/autoxray/templates /opt/autoxray/components /tmp/rel/v9.9.9/
+    rm -rf /tmp/rel/v9.9.9; mkdir -p /tmp/rel/v9.9.9; cp -R /opt/autoxray/autoxray /opt/autoxray/templates /opt/autoxray/components /tmp/rel/v9.9.9/
     (cd /tmp/rel/v9.9.9 && files=$(sed -n '/^RELEASE_FILES=(/,/)/p' autoxray | tr -d '()' | sed 's/^RELEASE_FILES=//' | tr ' ' '\n' | grep -E '^[A-Za-z0-9_./-]+$') && sha256sum $files > FILES.sha256)
     sed -i '/templates\/sub.html/d' /tmp/rel/v9.9.9/FILES.sha256
     AX_INSTALL_PROGRESS=1 AX_TG=n AX_FP=2 AX_USER=anna AX_WARP=n AUTOXRAY_REF=v9.9.9 AUTOXRAY_RAW=file:///tmp/rel AX_SUMS_BASE=file:///tmp/rel \
@@ -83,6 +83,10 @@ if grep -Eq '^(####[0-9]+####|AX_INSTALL_RESULT=)' /tmp/install.log || ! grep -q
 else
     pass "события передаются через отдельный дескриптор"
 fi
+
+for skipped in '82:Telegram Proxy' '88:WARP' '97:Telegram Bot'; do
+    check "пропущен этап ${skipped#*:}" grep -Fxq "####${skipped%%:*}####Установка autoXRAY####Пропущено — ${skipped#*:}####" /tmp/install.events
+done
 
 check "state.json создан" test -s /etc/autoxray/state.json
 check "autoxray в PATH" autoxray version
