@@ -25,9 +25,12 @@ HELP = {
     'scan_2': 'Подробный поиск: около 280 адресов, по 20 из диапазона, 1–3 минуты. ' + 'У Cloudflare тысячи адресов; от выбора зависит задержка. Замеры через туннель на российских сайтах (yandex.ru, vk.ru, rutube.ru). Затем серия запросов с паузой к трём лучшим, ещё 2–3 минуты. Изменить: autoxray warp depth more.',
     'scan_3': 'Все адреса диапазонов: около 3500, десятки минут. ' + 'У Cloudflare тысячи адресов; от выбора зависит задержка. Замеры через туннель на российских сайтах (yandex.ru, vk.ru, rutube.ru). Затем серия запросов с паузой к трём лучшим, ещё 2–3 минуты. Изменить: autoxray warp depth all.',
     'night': 'По умолчанию включено. Ночью перепроверяются 15 лучших адресов. Если все медленнее 300 мс, пересканируется весь выбранный набор и запоминается лучший адрес. Xray перезапускается только при смене на заметно лучший адрес. Изменить: autoxray warp nightly on или autoxray warp nightly off.',
-    'bot': 'Управление сервером через Telegram. Создайте бота у @BotFather (/newbot). Сейчас настройка после установки: autoxray bot setup, введите токен, отправьте боту сообщение и подтвердите администратора. /help — команды, /id — ваш ID. Не публикуйте токен.',
+    'bot': 'Управление сервером через Telegram. Создайте бота у @BotFather (/newbot). Для настройки после установки выполните autoxray bot setup, введите токен, отправьте боту сообщение и подтвердите администратора. /help — команды, /id — ваш ID. Не публикуйте токен.',
     'proxy': 'Web Proxy для Telegram (TeleMT / tproxy-server) на общем порту 443. Ссылка на личной странице пользователя. Не управляющий бот. Обновить: autoxray telegram update; удалить: autoxray telegram remove. Состояние модулей: /modules в боте. В обычном установщике включён по умолчанию, в тестовом TUI — нет.',
     'f2b': 'Защита SSH (по умолчанию выключена): 3 ошибки за 10 минут — бан на 24 часа, повторные до 30 дней. Недавние ошибки могут сразу заблокировать повторный вход. Нужна консоль VPS; снять бан: fail2ban-client set sshd unbanip IP. В боте: /fail2ban и /unban IP с подтверждением.',
+    'bot_later': 'Оставьте галочку для настройки позже через autoxray bot setup. Снимите для ввода данных сейчас.',
+    'bot_token': 'Токен от @BotFather после /newbot. В Preview используйте вымышленные данные. При установке токен проверяется через getMe.',
+    'bot_admin': 'Числовой ID личного аккаунта. Его можно узнать командой /id у уже настроенного бота autoXRAY. Сверьте ID перед выдачей прав.',
     'migrate': 'Перенос autoXRAY 2 в 3 с тем же доменом: UUID, ключи, пароль Hysteria2 и ссылка подписки сохраняются. Обычный установщик предлагает перенос (да по умолчанию). LOCAL TEST требует чистый сервер, миграция отключена.',
     'confirmed': 'Подтверждение реального изменения системы на тестовой VPS. Отмена установки не откатывает уже выполненные изменения.',
     'next': 'Перейти к следующему шагу мастера.',
@@ -76,7 +79,10 @@ def summary(cfg):
         lines.append(f"Узлов Bridge: {len(cfg['links'])}")
     lines.append("TLS fingerprint: " + cfg['fp'])
     lines.append("WARP: " + ('Недоступен в Bridge' if bridge else warp[cfg['warp']]))
-    lines.append("Telegram Bot: " + ('Настройка после установки' if cfg['bot'] else 'Пропустить'))
+    if cfg.get('bot_now'):
+        lines.append("Telegram Bot: настроить, ID администратора " + cfg['bot_admin'])
+    else:
+        lines.append("Telegram Bot: " + ('Настройка после установки' if cfg['bot'] else 'Пропустить'))
     for key, title in [('proxy', 'Telegram Proxy'), ('f2b', 'Fail2ban SSH')]:
         lines.append(title + (': Установить' if cfg[key] else ': Пропустить'))
     lines.append("Миграция: " + ('Симуляция в Preview' if cfg['migrate'] else 'Отключена'))
@@ -107,7 +113,10 @@ def run(scenario, *, live=False, diagnostic_logs=False):
     scan=radios([('1','Быстро'),('2','Подробно'),('3','Все адреса')],'1')
     night=u.CheckBox('Ночная проверка WARP',True)
     proxy=u.CheckBox('Telegram Proxy (TeleMT / tproxy-server)',False)
-    bot=u.CheckBox('Telegram Bot — настройка после установки',False)
+    bot=u.CheckBox('Telegram Bot',False)
+    later=u.CheckBox('Настроить после установки',True)
+    token=u.Edit('Токен бота: ', mask='*')
+    admin=u.Edit('Telegram ID администратора: ')
     f2b=u.CheckBox('Fail2ban SSH',False)
     migrate=u.CheckBox('Смоделировать миграцию (только Preview)', False)
     confirmed=u.CheckBox('Подтверждаю изменение системы на тестовом сервере',False)
@@ -133,7 +142,10 @@ def run(scenario, *, live=False, diagnostic_logs=False):
         if m=='bridge' and (not links or any(not x.startswith('vless://') or any(c.isspace() for c in x) for x in links)):
             raise ValueError('Для Bridge нужны VLESS-ссылки без пробелов')
         w=selected(warp) if m=='direct' else 'n'
-        return dict(domain=d,user=user.edit_text,mode=m,links=links,fp=selected(fp),warp=w,scan=selected(scan),night=night.state,proxy=proxy.state,bot=bot.state,f2b=f2b.state,migrate=migrate.state)
+        cfg = dict(domain=d,user=user.edit_text,mode=m,links=links,fp=selected(fp),warp=w,scan=selected(scan),night=night.state,proxy=proxy.state,bot=bot.state,f2b=f2b.state,migrate=migrate.state)
+        if bot.state and not later.state:
+            cfg.update(bot_now=True, bot_token=token.edit_text, bot_admin=admin.edit_text)
+        return cfg
     def quit_demo(*_): raise u.ExitMainLoop()
     def back(*_):
         nonlocal page
@@ -143,9 +155,9 @@ def run(scenario, *, live=False, diagnostic_logs=False):
     def forward(*_):
         nonlocal page
         try:
-            if page in (0,3):
+            if page in (0,2,3):
                 cfg=config()
-                build_request(cfg)
+                build_request(cfg if page else dict(cfg, bot_now=False, bot_token='', bot_admin=''))
         except ValueError as exc:
             error.set_text(('error',str(exc))); return
         if page==3:
@@ -165,7 +177,14 @@ def run(scenario, *, live=False, diagnostic_logs=False):
                 if selected(warp)!='n': rows += [text('Глубина сканирования','title')]+radio_fields(scan,'scan_')+[field(night,'night')]
             return rows
         if page==2:
-            return [text('Необязательные компоненты. Space / Enter — выбрать.','muted'),u.Divider(),field(bot,'bot'),text('   Управление сервером через Telegram','muted'),u.Divider(),field(proxy,'proxy'),text('   Отдельный прокси для Telegram','muted'),u.Divider(),field(f2b,'f2b'),text('   Защита SSH; недавние ошибки входа могут вызвать бан','muted'),u.Divider(),text('[ ] AI Guardian — недоступен','muted'),text('[ ] AI Assistant [BETA] — недоступен','muted')]
+            rows = [text('Необязательные компоненты. Space / Enter — выбрать.','muted'),u.Divider(),field(bot,'bot'),text('   Управление сервером через Telegram','muted')]
+            if bot.state:
+                rows.append(field(later, 'bot_later'))
+                if not later.state:
+                    if not live:
+                        rows.append(text('Preview без сети. Используйте вымышленные данные.', 'title'))
+                    rows.extend([field(token, 'bot_token'), field(admin, 'bot_admin')])
+            return rows+[u.Divider(),field(proxy,'proxy'),text('   Отдельный прокси для Telegram','muted'),u.Divider(),field(f2b,'f2b'),text('   Защита SSH; недавние ошибки входа могут вызвать бан','muted'),u.Divider(),text('[ ] AI Guardian — недоступен','muted'),text('[ ] AI Assistant [BETA] — недоступен','muted')]
         cfg=config()
         return [text(summary(cfg)),u.Divider(),text('LOCAL TEST: реальная установка изменит систему. Отмена не откатывает изменения.' if live else 'PREVIEW: реальная установка не выполняется.','error' if live else 'ok')]+([text('Диагностика: вывод может содержать секреты. Не публикуйте лог.','error')] if diagnostic_logs else [])+([field(confirmed,'confirmed')] if live else [])
     walker=u.SimpleFocusListWalker([])
@@ -208,6 +227,13 @@ def run(scenario, *, live=False, diagnostic_logs=False):
     def refresh(widget,state):
         if state: loop.set_alarm_in(0, lambda *_: show(widget))
     for _,w in mode+warp: u.connect_signal(w,'change',refresh)
+    def bot_changed(widget, state):
+        if (widget is bot and not state) or (widget is later and state):
+            token.set_edit_text('')
+            admin.set_edit_text('')
+        loop.set_alarm_in(0, lambda *_: show(widget))
+    for widget in (bot, later):
+        u.connect_signal(widget, 'change', bot_changed)
     def keys(key):
         if key=='esc': back()
         elif key in ('tab','shift tab'): frame.keypress(loop.screen.get_cols_rows(),'down' if key=='tab' else 'up')

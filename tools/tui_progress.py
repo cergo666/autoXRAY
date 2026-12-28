@@ -74,6 +74,20 @@ EDITS = {
 }
 
 
+EDITS['app.py'].extend([
+    ('"Completed with warnings"', '"Завершено с предупреждениями"', 1),
+    ('"Completed"', '"Успешно завершено"', 1),
+    ('Failed (exit code {code})', 'Ошибка (код {code})', 1),
+    ('"Stopped" if code', '"Остановлено" if code', 1),
+    ('("L", "show log"), ("Q", "quit")', '("L", "Журнал"), ("Q", "Выход")', 1),
+    ('("Enter", "close")', '("Enter", "Закрыть")', 2),
+    ('("L", "log")', '("L", "Журнал")', 2),
+    ('("L", "full log")', '("L", "Весь журнал")', 1),
+    ('completed in {took}', 'завершено за {took}', 1),
+])
+EDITS['widgets.py'].append(('            if step.finished is None and phase in (Phase.running, Phase.stopping):', '            if step.name.startswith("Пропущено — ") and not step.failed:\n                icon, attr, took = (("muted", "–"), "muted", "")\n            elif step.finished is None and phase in (Phase.running, Phase.stopping):', 1))
+
+
 def prepare_engine(source, target):
     """Copy the exact installed source into a private, fresh package directory."""
     source, target = Path(source), Path(target)

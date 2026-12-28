@@ -50,6 +50,8 @@ def run_preview(config, scenario='completed', *, delay=0.25, on_progress=None,
     # Fixture does not need actual domain, username or Bridge credentials.
     del args
     env = dict(overrides, AX_USER='fixture', PYTHONIOENCODING='utf-8')
+    if config.get('bot_now'):
+        env['AX_NO_BOT'] = '0'  # fixture only, no API calls
     return run_install([sys.executable, str(WORKER), 'fixture', scenario, str(delay)],
                        env, on_progress=on_progress, bot_deferred=deferred,
                        cancel_requested=cancel_requested)
@@ -102,10 +104,12 @@ def launch_preview(config, logo, *, scenario='completed'):
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             safe_config = dict(config, domain='vpn.example.com', user='fixture',
                                links=['vless://00000000-0000-4000-8000-000000000001@example.com:443'] * len(config['links']))
+            if config.get('bot_now'):
+                safe_config.update(bot_token='1:' + 'x' * 32, bot_admin='1')
             json.dump(safe_config, stream)
         command = [sys.executable, str(WORKER.with_name('tui_progress.py')),
                    '--warnings-exit-2', '--title', 'autoXRAY',
-                   '--subtitle', 'Interactive installer · PREVIEW', '--logo', str(logo),
+                   '--subtitle', 'Мастер установки · Проверка', '--logo', str(logo),
                    '--auto-exit', '0', '--', sys.executable, str(WORKER),
                    'worker', str(path), scenario]
         rc = subprocess.call(command)

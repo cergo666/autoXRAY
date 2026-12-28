@@ -1,12 +1,28 @@
 """Translate the TUI v4 configuration into the existing installer interface.
 
 Pure function: no subprocesses, filesystem writes, network or secret logging.
-Telegram bot enrollment is deferred until the protected setup flow exists.
+Bot enrollment runs separately after the core installer succeeds.
 """
 import re
 from urllib.parse import urlsplit
 
 FINGERPRINTS = ('chrome', 'firefox', 'safari', 'ios', 'android', 'edge', '360', 'qq')
+
+
+def bot_credentials(config):
+    if not config.get('bot_now', False):
+        if config.get('bot_token') or config.get('bot_admin'):
+            raise ValueError('Отключите ввод данных бота и очистите поля')
+        return None
+    if config['bot_now'] is not True or config.get('bot') is not True:
+        raise ValueError('Сначала включите Telegram Bot')
+    token, admin = config.get('bot_token'), config.get('bot_admin')
+    if not isinstance(token, str) or not re.fullmatch(r'[1-9][0-9]{0,15}:[A-Za-z0-9_-]{20,128}', token):
+        raise ValueError('Проверьте формат токена от @BotFather')
+    if (not isinstance(admin, str) or not re.fullmatch(r'[1-9][0-9]{0,15}', admin)
+            or int(admin) >= 2**52):
+        raise ValueError('Введите положительный числовой Telegram ID без пробелов')
+    return token, admin
 
 
 def build_request(config):
@@ -68,4 +84,4 @@ def build_request(config):
         'AX_BOT_TOKEN': '',
         'AX_BOT_ADMIN': '',
     }
-    return [domain, *links], env, config['bot']
+    return [domain, *links], env, bot_credentials(config) is None and config['bot']

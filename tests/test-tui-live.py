@@ -40,6 +40,31 @@ class LiveTest(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_bot_stdin(self):
+        token = '123:' + 'X' * 30
+        cfg = dict(BASE, bot=True, bot_now=True, bot_token=token, bot_admin='1234')
+        with patch('tui_live.run_install', return_value=('completed', ())) as install, \
+                patch('tui_live.subprocess.run') as cmd, \
+                patch.object(Path, 'read_text', return_value='{"bot":{"enabled":true,"admins":[1234]}}'):
+            self.assertEqual(tui_live.run_live(cfg), ('completed', ()))
+            self.assertNotIn(token, repr(install.call_args))
+            call = cmd.call_args_list[0]
+            self.assertEqual(call.kwargs['input'], (token + '\n').encode())
+            self.assertNotIn(token, repr(call.args))
+            self.assertNotIn(token, repr(call.kwargs['env']))
+            self.assertEqual(call.kwargs['stderr'], subprocess.DEVNULL)
+            self.assertEqual(call.kwargs['stdout'], subprocess.DEVNULL)
+
+    def test_bot_failure_and_cancel(self):
+        cfg = dict(BASE, bot=True, bot_now=True, bot_token='123:'+'x'*25, bot_admin='42')
+        with patch('tui_live.run_install', return_value=('failed', ('installer_exit',))) as run, \
+                patch('tui_live.enroll_bot', return_value=False) as setup:
+            self.assertEqual(tui_live.run_live(cfg)[0], 'failed')
+            run.return_value = ('completed', ())
+            self.assertEqual(tui_live.run_live(cfg, cancel_requested=lambda: True)[0], 'failed')
+            setup.assert_not_called()
+            self.assertEqual(tui_live.run_live(cfg), ('warnings', ('bot_setup',)))
+
     def test_require_root(self):
         with patch('tui_live.os.geteuid', return_value=1000), patch('tui_live.run_install') as run:
             with self.assertRaisesRegex(ValueError, 'root'):

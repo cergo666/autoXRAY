@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from tui_install_config import build_request
+from tui_install_config import build_request, bot_credentials
 from tui_install_runner import run_install
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,13 +122,45 @@ def live_request(config):
     return ['/bin/bash', str(ROOT / 'install.sh'), '--plain', *args], env, deferred
 
 
+def enroll_bot(credentials, env):
+    # The existing CLI reads the token via read -s and calls getMe before
+    # activating the bot. Never forward its output into diagnostic logs.
+    token, admin = credentials
+    clean = {k: env[k] for k in ('PATH', 'HOME', 'LANG', 'LC_ALL')}
+    try:
+        for argv, data in [
+            (['/usr/local/bin/autoxray', 'bot', 'setup', '--admin', admin],
+             (token + '\n').encode('ascii')),
+            (['/usr/bin/systemctl', 'is-active', '--quiet', 'autoxray-bot'], None),
+        ]:
+            subprocess.run(argv, input=data, env=clean, check=True, timeout=90,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        state = json.loads(Path('/etc/autoxray/state.json').read_text(encoding='utf-8'))
+        return state['bot']['enabled'] is True and int(admin) in state['bot']['admins']
+    except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        return False
+
+
 def run_live(config, *, on_progress=None, cancel_requested=None, on_log=None):
     argv, env, deferred = live_request(config)
     if on_log is not None:
         env['AX_INSTALL_DIAGNOSTICS'] = '1'
-    return run_install(argv, env,
-                       on_progress=on_progress, bot_deferred=deferred,
-                       cancel_requested=cancel_requested, cancel_grace=5.0, on_log=on_log)
+    credentials = bot_credentials(config)
+    def report(n, label):
+        if on_progress and (not credentials or n < 97):
+            on_progress(n, label)
+    status, codes = run_install(argv, env, on_progress=report, bot_deferred=deferred,
+                                cancel_requested=cancel_requested, cancel_grace=5.0, on_log=on_log)
+    if credentials and status in ('completed', 'warnings'):
+        if cancel_requested and cancel_requested():
+            return 'failed', ('installer_cancelled',)
+        if on_progress:
+            on_progress(97, 'Настройка Telegram Bot')
+        if not enroll_bot(credentials, env):
+            status, codes = 'warnings', (*codes, 'bot_setup')
+        if on_progress:
+            on_progress(99, 'Вывод результата')
+    return status, codes
 
 
 def warning_help(code, *, warp):
@@ -221,7 +253,7 @@ def launch_live(config, logo, *, diagnostic_logs=False):
             json.dump(config, stream)
         command = [sys.executable, str(WORKER.with_name('tui_progress.py')),
                    '--warnings-exit-2', '--title', 'autoXRAY',
-                   '--subtitle', 'Interactive installer · LOCAL TEST', '--logo', str(logo),
+                   '--subtitle', 'Мастер установки · Тестовая VPS', '--logo', str(logo),
                    '--auto-exit', '0', '--', sys.executable, str(WORKER)]
         if diagnostic_logs:
             command.append('--diagnostic-logs')
@@ -229,7 +261,7 @@ def launch_live(config, logo, *, diagnostic_logs=False):
         rc = subprocess.call(command)
     if rc in (0, 2):
         print_post_install_help()
-        if config['bot']:
+        if config['bot'] and not config.get('bot_now'):
             print('Настроить Telegram Bot отдельно: autoxray bot setup')
     else:
         print('Установка не завершена. Отмена не откатывает изменения системы.')

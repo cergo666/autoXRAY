@@ -67,6 +67,7 @@ done
 [[ ! -e $tmp/unexpected-operation ]]
 # Mock systemctl for runtime probes without modifying actual services.
 (
+  # shellcheck disable=SC2034  # Used by sourced module_health
   DRY=0
   systemctl() { [[ $* == 'is-active --quiet telemt' || $* == 'is-active --quiet autoxray-bot' ]]; }
   [[ $(module_health telegram-bot) == active ]]
@@ -78,6 +79,7 @@ cmp "$STATE" "$tmp/original"
 # Lifecycle implementation: isolate state, never access real systemd or units.
 (
   AX_ETC="$tmp"
+  # shellcheck disable=SC2034  # Used by sourced state functions
   LOCK="$tmp/state.lock"
   STATE="$tmp/toggle.json"
   cp "$tmp/original" "$STATE"
@@ -170,5 +172,28 @@ EOF
   rm "$tmp/bot-setup"
   if AX_BOT_TOKEN=fixture AX_BOT_ADMIN='' module_bot_provision </dev/null 2>/dev/null; then exit 1; fi
   [[ ! -e $tmp/bot-setup ]]
+)
+# Exercise the TUI stdin contract with real bot_setup and fake Telegram responses.
+(
+  AX_ETC="$tmp"
+  STATE="$AX_ETC/bot-state.json"
+  BOT_TOKEN_FILE="$tmp/tui.token"
+  printf '{}\n' >"$STATE"
+  state_lock_held() { return 0; }
+  bot_write_unit() { :; }
+  svc() { :; }
+  tg_send() { :; }
+  tg_call() {
+    [[ $1 == getMe ]] || return 1
+    printf '%s\n' '{"ok":true,"result":{"username":"fixture"}}'
+  }
+  fixture='123456:abcdefghijklmnopqrstuvwx'
+  bot_setup --admin 1234 <<<"$fixture" >"$tmp/setup.log" 2>&1
+  [[ $(cat "$BOT_TOKEN_FILE") == "$fixture" && $(stat -c %a "$BOT_TOKEN_FILE") == 600 ]]
+  jq -e '.bot.enabled and .bot.admins == [1234]' "$STATE" >/dev/null
+  tg_call() { echo '{"ok":false}'; }
+  if (bot_setup --admin 1234 <<<"${fixture}X") >>"$tmp/setup.log" 2>&1; then exit 1; fi
+  [[ $(cat "$BOT_TOKEN_FILE") == "$fixture" && ! -e $tmp/.bot.token.new ]]
+  if grep -Fq "$fixture" "$tmp/setup.log" "$STATE"; then exit 1; fi
 )
 echo 'Module registry tests passed'

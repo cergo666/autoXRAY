@@ -36,6 +36,39 @@ class EngineTest(unittest.TestCase):
         self.before = (self.source / 'app.py').read_bytes()
         prepare_engine(self.source, self.target)
 
+    def test_bot_fields(self):
+        from unittest.mock import patch
+        import urwid as u
+        import tui_installer as t
+        def drive(loop):
+            frame=loop.widget.original_widget
+            walker=frame.body.original_widget.body
+            def find(k):
+                return next(x for x in walker if getattr(x,'help_key',None)==k)
+            def enter(k):
+                find(k).keypress((76,), 'enter')
+            def toggle(k):
+                w=find(k).original_widget
+                w.set_state(not w.state)
+                loop.set_alarm_in.call_args.args[1]()
+            enter('next');enter('next')
+            toggle('bot');toggle('bot_later')
+            token=find('bot_token').original_widget
+            admin=find('bot_admin').original_widget
+            token.set_edit_text('12345:'+'Z'*32)
+            admin.set_edit_text('456')
+            assert b'ZZZZ' not in b''.join(token.render((76,)).text)
+            toggle('bot')
+            assert not token.edit_text and not admin.edit_text
+            toggle('bot')
+            token.set_edit_text('12345:'+'Z'*32)
+            admin.set_edit_text('456')
+            enter('next')
+            assert b'ZZZZ' not in b''.join(frame.render((90,44)).text)
+            self.assertIn(b'456', b''.join(frame.render((90,44)).text))
+        with patch.object(u.MainLoop, 'run', drive), patch.object(u.MainLoop, 'set_alarm_in'):
+            self.assertEqual(t.run('completed'), 0)
+
     def test_overlay(self):
         self.assertEqual(self.before, (self.source / 'app.py').read_bytes())
         self.assertIn(b'"HHHH", fcntl.ioctl', (self.target / 'app.py').read_bytes())
@@ -93,7 +126,14 @@ class EngineTest(unittest.TestCase):
         # Load the patched package, never the system copy.
         sys.path.insert(0, str(self.target.parent))
         self.addCleanup(sys.path.remove, str(self.target.parent))
-        from cli_progress.widgets import Bar, Logo, Phase
+        from cli_progress.widgets import Bar, Logo, Phase, Steps
+        steps = Steps()
+        steps.advance('Пропущено — WARP')
+        steps.finish()
+        steps.tick(time.monotonic(), Phase.done)
+        row = b''.join(steps.render((76,)).text).decode()
+        self.assertIn('–', row)
+        self.assertNotIn('✓', row)
         from cli_progress.theme import PALETTE
         bar = Bar()
         bar.finish(Phase.warnings, 100)

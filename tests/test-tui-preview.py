@@ -54,6 +54,23 @@ class PreviewTest(unittest.TestCase):
                          ('failed', ('installer_cancelled',)))
         self.assertEqual(seen, [0])
 
+    def test_bot_preview(self):
+        token = '12345:' + 'z' * 32
+        cfg = dict(BASE, bot=True, bot_now=True, bot_token=token, bot_admin='987654321')
+        self.assertNotIn(token, summary(cfg))
+        self.assertEqual(run_preview(cfg, delay=0), ('completed', ()))
+        def inspect(argv):
+            data = Path(argv[-2]).read_text()
+            for secret in (token, cfg['bot_admin']):
+                self.assertNotIn(secret, data + repr(argv))
+            return 0
+        with patch('tui_preview.subprocess.call', side_effect=inspect):
+            self.assertEqual(launch_preview(cfg, 'logo.txt'), 0)
+        for override in (dict(bot=False), dict(bot_token=token+'\n'), dict(bot_admin='0'),
+                         dict(bot_admin='-5'), dict(bot_admin='12x'), dict(bot_admin=str(2**52))):
+            with self.assertRaises(ValueError):
+                launch_preview({**cfg, **override}, 'logo.txt')
+
     def test_failure(self):
         seen = []
         self.assertEqual(run_preview(BASE, 'failed', delay=0, on_progress=lambda n, _: seen.append(n)),
