@@ -6020,7 +6020,9 @@ module_proxy_provision() { (
   fi
   if [[ $status == configured_enabled ]]; then
     [[ $(module_health telegram-proxy) == active ]] || { warn 'Telegram-прокси настроен, но службы недоступны; проверьте их перед повторной установкой.'; return 1; }
-    ok 'Telegram-прокси уже настроен; существующая ссылка сохранена.'
+    # A previous telegram set may have saved the link before render failed.
+    locked apply_or_die || return 1
+    ok 'Конфигурация Telegram-прокси применена, существующая ссылка сохранена.'
     return 0
   fi
   DOMAIN=$(st '.domain') && WEB_PATH=$(st '.web') && socksUser=$(st '.socks.user') && socksPasw=$(st '.socks.pass') || return 1

@@ -637,6 +637,14 @@ fi
 # Telegram Web Proxy
 # ==========================================
 install_stage "5/6" "Службы, WARP и подписки"
+# The default AX_TG=y must not resume a proxy explicitly paused by the admin.
+if [[ $REUSE == true && $INSTALL_MTP == true ]]; then
+    proxy_status=$(autoxray modules status telegram-proxy) || die "Не удалось определить состояние Telegram Proxy."
+    if [[ $proxy_status == 'telegram-proxy: configured_disabled' ]]; then
+        INSTALL_MTP=false
+        echo "Telegram Proxy остаётся на паузе. Для включения: autoxray modules enable telegram-proxy --yes"
+    fi
+fi
 if [[ $INSTALL_MTP != true ]]; then
     install_progress 82 "Пропущено — Telegram Proxy"
 else

@@ -56,7 +56,7 @@ export AX_TEST_F2B_STATUS_LOG=/tmp/install-fail2ban-status.log
 run_install() {
     local event_fd=''
     [[ ${4:-0} != 1 ]] || event_fd=3
-    AX_INSTALL_PROGRESS=${4:-0} AX_INSTALL_EVENT_FD=$event_fd AX_TG=n AX_FP=${1:-2} AX_USER=anna AX_WARP=n AX_MIGRATE=${2:-y} AX_FAIL2BAN=${3:-} AUTOXRAY_SRC=/opt/autoxray \
+    AX_INSTALL_PROGRESS=${4:-0} AX_INSTALL_EVENT_FD=$event_fd AX_TG=${5:-n} AX_FP=${1:-2} AX_USER=anna AX_WARP=n AX_MIGRATE=${2:-y} AX_FAIL2BAN=${3:-} AUTOXRAY_SRC=/opt/autoxray \
         bash /opt/autoxray/install.sh "$DOMAIN" </dev/null >/tmp/install.log 2>&1 3>/tmp/install.events
 }
 
@@ -127,5 +127,17 @@ fi
 [ "$uuid_before" = "$(jq -r '.users[0].uuid' /etc/autoxray/state.json)" ] && pass "UUID не изменился при повторном запуске" || fail "UUID изменился"
 [ "$(sha256sum </etc/fail2ban/jail.local)" = "$fail2ban_before" ] && pass "существующие настройки Fail2ban сохранены" || fail "конфигурация Fail2ban изменилась"
 [ "$(sha256sum <"$AX_TEST_F2B_STATUS_LOG")" = "$fail2ban_status_before" ] && pass "повторная установка пропустила Fail2ban" || fail "Fail2ban проверен повторно"
+
+if [[ $scenario == fresh ]]; then
+    step "Повторная установка с AX_TG=y сохраняет паузу Telegram Proxy"
+    state=/etc/autoxray/state.json
+    paused='tg://webproxy?server=vpn.test&secret=fixture'
+    jq --arg link "$paused" '.telegram = {enabled:false, link:"", paused_link:$link}' "$state" > /tmp/paused.json || exit 1
+    cat /tmp/paused.json > "$state" || exit 1
+    run_install 1 y n 1 y && grep -qx 'AX_INSTALL_RESULT=completed' /tmp/install.events &&
+        grep -qx '####82####Установка autoXRAY####Пропущено — Telegram Proxy####' /tmp/install.events &&
+        jq -e --arg link "$paused" '.telegram == {enabled:false, link:"", paused_link:$link}' "$state" >/dev/null &&
+        pass "Переустановка завершена, пауза и ссылка сохранены" || fail "Нарушена переустановка с прокси на паузе"
+fi
 
 finish

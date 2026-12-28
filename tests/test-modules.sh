@@ -142,25 +142,40 @@ if (cmd_modules provision ai-guardian --yes) 2>/dev/null; then exit 1; fi
 # Exercise adapters without invoking actual component installers or systemd.
 (
   STATE="$tmp/proxy.json"
-  printf '%s\n' '{"domain":"vpn.test","web":"/var/www/vpn.test","socks":{"user":"u","pass":"p"},"telegram":{"enabled":false}}' > "$STATE"
+  printf '%s\n' '{"domain":"vpn.test","users":[],"web":"/var/www/vpn.test","socks":{"user":"u","pass":"p"},"telegram":{"enabled":false}}' > "$STATE"
   TPL_DIR="$tmp/templates"
   mkdir -p "$TPL_DIR/telegram"
   cat > "$TPL_DIR/telegram/install.sh" <<'EOF'
 [[ $DOMAIN == vpn.test && $WEB_PATH == /var/www/vpn.test && $socksUser == u && $socksPasw == p ]] || exit 1
 MTProto='tg://webproxy?server=vpn.test&secret=fixture'
 EOF
-  cmd_telegram() { [[ $1 == set && $2 == 'tg://webproxy?server=vpn.test&secret=fixture' ]] && touch "$tmp/proxy-set"; }
-  module_health() { printf '%s\n' active; }
-  module_proxy_provision >/dev/null
-  [[ -f $tmp/proxy-set ]]
-  rm "$tmp/proxy-set"
+  AX_ETC="$tmp"
+  LOCK="$tmp/proxy.lock"
+  module_health() { echo active; }
+  render_all() {
+    state_lock_held || return 1
+    echo render >>"$tmp/renders"
+    [[ -f $tmp/render-ok ]]
+  }
+  mv "$TPL_DIR/telegram/install.sh" "$tmp/working-installer"
   printf '%s\n' 'exit 1' > "$TPL_DIR/telegram/install.sh"
   if module_proxy_provision >/dev/null 2>&1; then exit 1; fi
-  [[ ! -e $tmp/proxy-set ]]
-  jq '.telegram.enabled = true' "$STATE" > "$tmp/enabled.json"
-  STATE="$tmp/enabled.json"
-  module_proxy_provision >/dev/null # preserves existing installation
-  [[ ! -e $tmp/proxy-set ]]
+  [[ ! -e $tmp/renders && $(module_status telegram-proxy) == not_enabled ]]
+  mv "$tmp/working-installer" "$TPL_DIR/telegram/install.sh"
+  # The first render fails after cmd_telegram has persisted the link.
+  if module_proxy_provision >/dev/null 2>&1; then exit 1; fi
+  [[ $(module_status telegram-proxy) == configured_enabled ]]
+  [[ $(st '.telegram.link') == 'tg://webproxy?server=vpn.test&secret=fixture' ]]
+  cp "$STATE" "$tmp/saved-proxy"
+  printf '%s\n' 'exit 1' > "$TPL_DIR/telegram/install.sh"
+  if module_proxy_provision >/dev/null 2>&1; then
+    echo 'Retry reported success despite failed render' >&2
+    exit 1
+  fi
+  touch "$tmp/render-ok"
+  module_proxy_provision >/dev/null
+  [[ $(wc -l <"$tmp/renders") -eq 3 ]]
+  cmp "$STATE" "$tmp/saved-proxy"
   module_health() { printf '%s\n' not_active; }
   if module_proxy_provision >/dev/null 2>&1; then exit 1; fi
 )
