@@ -38,6 +38,47 @@ button mod:view:telegram-bot >/dev/null
 callback modules
 button mod:view:telegram-proxy >/dev/null
 jq -e 'all(.inline_keyboard[][]; (.callback_data|utf8bytelength)<=64)' "$tmp/kb" >/dev/null
+button mod:view:oxidns >/dev/null
+(
+  ox_available() { return 0; }
+  ox_health() { echo not_active; }
+  uname() { echo x86_64; }
+  callback mod:view:oxidns
+  button mod:ask:oxidns:install >/dev/null
+  callback mod:ask:oxidns:install
+  button mod:yes: >/dev/null
+)
+# The full dispatcher rejects groups, mismatched identities and non-admins.
+(
+  token=$(printf '%048d' 1)
+  jq --arg t "$token" '.domain="vpn.test" | .oxidns={mode:"managed",enabled:true,token:$t}' "$STATE" >"$tmp/url-state"
+  STATE="$tmp/url-state"
+  need_root() { :; }
+  ox_health() { echo active; }
+  curl() {
+    [[ $* == *'--data-binary @-'* && $* != *"$token"* ]] || return 1
+    cat >"$tmp/private"
+    echo '{"ok":true}'
+  }
+  click_dns() {
+    bot_handle_update "{\"callback_query\":{\"id\":\"id\",\"from\":{\"id\":$1},\"message\":{\"chat\":{\"id\":$2,\"type\":\"$3\"},\"message_id\":77},\"data\":\"mod:link:oxidns\"}}"
+  }
+  callback mod:view:oxidns
+  button mod:link:oxidns >/dev/null
+  if grep -Fq "$token" "$tmp/kb" "$tmp/reply"; then exit 1; fi
+  click_dns 123 123 group
+  click_dns 456 123 private
+  click_dns 789 789 private
+  [[ ! -e $tmp/private ]]
+  click_dns 123 123 private
+  jq -e --arg link "https://vpn.test/resolve/$token" '
+    .chat_id==123 and .protect_content and .link_preview_options.is_disabled and
+    (.text|contains($link)) and .reply_markup.inline_keyboard[0][0].copy_text.text==$link' "$tmp/private" >/dev/null
+  rm "$tmp/private"
+  sed -i '/"oxidns": {/,/}/s/"enabled": true/"enabled": false/' "$STATE"
+  click_dns 123 123 private
+  [[ ! -e $tmp/private ]]
+)
 callback mod:view:telegram-bot
 if grep -q 'mod:ask' "$tmp/kb"; then exit 1; fi
 callback mod:view:telegram-proxy

@@ -32,6 +32,8 @@ def build_request(config):
     log them: Bridge URLs contain credentials. Do not execute this request until
     the output protection and installer result handling are in place.
     """
+    if type(config.get('oxidns', False)) is not bool:
+        raise ValueError('Некорректный переключатель OxiDNS')
     domain = config['domain']
     user = config['user']
     mode = config['mode']
@@ -74,6 +76,7 @@ def build_request(config):
         'AX_USER': user,
         'AX_FP': fp,
         'AX_TG': yn(config['proxy']),
+        'AX_OXIDNS': yn(config.get('oxidns', False)),
         'AX_FAIL2BAN': yn(config['f2b']),
         'AX_MIGRATE': yn(config['migrate']),
         'AX_WARP': warp,

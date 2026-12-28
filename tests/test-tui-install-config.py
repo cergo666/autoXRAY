@@ -20,11 +20,16 @@ class ConfigTest(unittest.TestCase):
         args, env, deferred = self.request()
         self.assertEqual(args, ['vpn.example.com'])
         self.assertEqual(env, {'AX_INSTALL_PROGRESS': '1', 'AX_USER': 'main',
-            'AX_FP': 'firefox', 'AX_TG': 'n', 'AX_FAIL2BAN': 'n',
+            'AX_FP': 'firefox', 'AX_TG': 'n', 'AX_OXIDNS': 'n', 'AX_FAIL2BAN': 'n',
             'AX_MIGRATE': 'y', 'AX_WARP': 'n', 'AX_WARP_SCAN': '1',
             'AX_WARP_NIGHT': 'n', 'AX_NO_BOT': '1', 'AX_BOT_TOKEN': '',
             'AX_BOT_ADMIN': ''})
         self.assertFalse(deferred)
+
+    def test_oxidns(self):
+        self.assertEqual(self.request(oxidns=True)[1]['AX_OXIDNS'], 'y')
+        with self.assertRaises(ValueError):
+            self.request(oxidns='y')
 
     def test_modules_independent(self):
         for proxy in (False, True):

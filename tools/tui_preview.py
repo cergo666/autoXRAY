@@ -32,6 +32,7 @@ def fixture(scenario, delay):
         if ((n == 45 and os.environ['AX_FAIL2BAN'] == 'n') or
                 (n == 82 and os.environ['AX_TG'] == 'n') or
                 (n == 88 and os.environ['AX_WARP'] == 'n') or
+                (n == 95 and os.environ['AX_OXIDNS'] == 'n') or
                 (n == 97 and os.environ['AX_NO_BOT'] == '1')):
             label = SKIPPED[n]
         emit(f'####{n}####Установка autoXRAY####{label}####')

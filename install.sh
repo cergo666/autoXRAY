@@ -5,7 +5,7 @@
 # Запуск:  bash -c "$(curl -L https://github.com/cergo666/autoXRAY/releases/latest/download/install.sh)" -- домен.com
 # Мост RU -> EU: добавьте vless:// ссылки EU-серверов после домена (XHTTP/RAW TLS):
 #          ... -- домен.com "vless://..." "vless://..."
-# Автоматизация: AX_TG=y|n AX_FP=1..8 AX_USER=имя AX_WARP=n|y|ru AX_FAIL2BAN=y|n bash install.sh домен.com
+# Автоматизация: AX_TG=y|n AX_OXIDNS=y|n AX_FP=1..8 AX_USER=имя AX_WARP=n|y|ru AX_FAIL2BAN=y|n bash install.sh домен.com
 # Отладка из локальной копии репозитория: AUTOXRAY_SRC=/путь/к/репозиторию
 
 GRN='\033[1;32m'
@@ -250,6 +250,10 @@ install_options() {
             install_menu choice "Telegram Web Proxy" 0 "Установить" "Пропустить"
             AX_TG=y; [[ $choice == 1 ]] && AX_TG=n
         fi
+        if [[ -z $AX_OXIDNS ]]; then
+            install_menu choice "OxiDNS · личный DoH через HTTPS 443 (x86_64)" 0 "Пропустить" "Установить"
+            AX_OXIDNS=n; [[ $choice == 1 ]] && AX_OXIDNS=y
+        fi
         if [[ -z $AX_FP ]]; then
             install_menu choice "TLS fingerprint" 1 Chrome Firefox Safari iOS Android Edge 360 QQ
             AX_FP=$((choice + 1))
@@ -259,6 +263,11 @@ install_options() {
             warp_choices=(n y ru); AX_WARP=${warp_choices[choice]}
         fi
     fi
+    if [[ -t 0 && -z $AX_OXIDNS && -z $AX_TG ]]; then
+        ask AX_OXIDNS "Установить OxiDNS с личным DoH на 443 (x86_64)? (y/N)" n
+    fi
+    AX_OXIDNS=${AX_OXIDNS:-n}
+    [[ $AX_OXIDNS =~ ^[YyNn]$ ]] || die 'AX_OXIDNS: укажите y или n.'
     ask AX_TG "Устанавливать Web Proxy для Telegram? (y/n, по умолчанию y):" y
     [[ "$AX_TG" =~ ^[Yy]$ ]] && INSTALL_MTP=true || INSTALL_MTP=false
 
@@ -324,6 +333,7 @@ install_options() {
         install_stage "План" "Проверьте параметры установки"
         printf '   Домен          %s\n   Режим          %s\n   Первый клиент  %s\n   Fingerprint    %s\n   Telegram       %s\n   WARP           %s\n' \
             "$DOMAIN" "$INIT_MODE" "$AX_USER" "$fpBro" "$AX_TG" "$WARP_MODE"
+        echo "   OxiDNS         $AX_OXIDNS"
         if [[ -n $EXISTING_MODE ]]; then
             echo "   Используются параметры и пользователи существующей установки."
         elif [[ $INIT_MODE == bridge ]]; then
@@ -357,7 +367,7 @@ KEYRING_PKG=$([ "$ID" = "ubuntu" ] && echo "ubuntu-keyring" || echo "debian-arch
 install_stage "1/6" "Системные пакеты и nginx"
 echo -e "${YEL}Подготовка официального репозитория Nginx для $ID ($VERSION_CODENAME)...${NC}"
 apt-get update || die "apt-get update не выполнен"
-apt-get install -y curl gnupg2 ca-certificates lsb-release "$KEYRING_PKG" jq dnsutils openssl wget tar socat cron gettext-base qrencode util-linux git openssh-client python3 \
+apt-get install -y curl iproute2 gnupg2 ca-certificates lsb-release "$KEYRING_PKG" jq dnsutils openssl wget tar socat cron gettext-base qrencode util-linux git openssh-client python3 \
     || die "Не удалось установить зависимости"
 
 NGINX_KEY_TMP=$(mktemp)
@@ -677,6 +687,18 @@ esac
 install_progress 94 "Применение конфигурации"
 autoxray render || die "Не удалось применить конфигурацию Xray (autoxray render)"
 
+if [[ $AX_OXIDNS =~ ^[Yy]$ ]]; then
+    install_progress 95 "Настройка OxiDNS"
+    case $(autoxray modules status oxidns) in
+        'oxidns: not_installed')
+            autoxray modules install oxidns --yes || install_warning oxidns_setup "OxiDNS не установлен. Проверьте autoxray modules status oxidns." ;;
+        'oxidns: configured_disabled') echo 'OxiDNS остаётся выключенным.' ;;
+        'oxidns: configured_enabled') echo 'Настройки OxiDNS сохранены.' ;;
+        *) install_warning oxidns_setup "Не удалось определить состояние OxiDNS." ;;
+    esac
+else
+    install_progress 95 "Пропущено — OxiDNS"
+fi
 autoxray setup-cron || install_warning cron_setup "Не удалось настроить задачи cron."
 
 # ==========================================

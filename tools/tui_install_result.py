@@ -7,7 +7,7 @@ A zero exit status alone is not sufficient. Progress is never a result.
 PREFIX = 'AX_INSTALL_RESULT='
 WARNING_CODES = frozenset({
     'web_page', 'warp_depth', 'warp_nightly', 'warp_connect', 'cron_setup',
-    'bot_setup', 'fail2ban_unavailable', 'status_report', 'user_link',
+    'oxidns_setup', 'bot_setup', 'fail2ban_unavailable', 'status_report', 'user_link',
 })
 
 

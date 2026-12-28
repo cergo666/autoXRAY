@@ -1311,7 +1311,11 @@ FALLBACK_STATIC='    location / {
 # nginx.conf собирается из шаблона и state.json; при ошибке `nginx -t` прежний файл возвращается.
 render_nginx() { (
   local tpl="$TPL_DIR/nginx.conf" out fb new
-  [[ -f $tpl ]] || { warn "Нет шаблона $tpl — nginx.conf не обновлён."; return 0; }
+  if [[ ! -f $tpl ]]; then
+    warn "Нет шаблона $tpl — nginx.conf не обновлён."
+    [[ $(ox_status) == not_installed ]] || return 1
+    return 0
+  fi
   local f; for f in "$NGX_MAP" "$NGX_ANN" "$NGX_DEV"; do [[ -f $f ]] || write_generated_file "$f" '' true || return 1; done
   fb=$FALLBACK_STATIC
   [[ $(st '.telegram.enabled // false') == true ]] && fb=$FALLBACK_PROXY
@@ -1329,6 +1333,11 @@ render_nginx() { (
         add_header X-Robots-Tag \"noindex\" always;
     }"
   fi
+  local doh
+  doh=$(ox_location) || { warn 'Проверьте параметры OxiDNS.'; return 1; }
+  [[ -z $doh || $out == *'{{OXIDNS}}'* ]] || return 1
+  if [[ -n $doh && -n $rb ]]; then doh+=$'\n'; fi
+  out=${out//'{{OXIDNS}}'/$doh}
   out=${out//'{{REPORTS}}'/$rb}
   out=${out//'{{FALLBACK}}'/$fb}
   out=${out//'{{NGX_MAP}}'/$NGX_MAP}
@@ -1349,7 +1358,7 @@ render_nginx() { (
   printf '%s\n' "$out" >"$new" || return 1
   if cmp -s "$new" "$NGX_CONF"; then return 0; fi
   [[ ! -f $NGX_CONF ]] || cp -p "$NGX_CONF" "$NGX_CONF.bak" || return 1
-  write_generated_file "$NGX_CONF" '' cat "$new" || return 1
+  write_generated_file "$NGX_CONF" "${doh:+600}" cat "$new" || return 1
   if command -v nginx >/dev/null 2>&1 && ! nginx -t >/tmp/autoxray-nginx.log 2>&1; then
     warn "nginx отклонил конфиг, возвращаю прежний. Лог: /tmp/autoxray-nginx.log"; tail -n 5 /tmp/autoxray-nginx.log >&2
     if [[ -f $NGX_CONF.bak ]]; then cp -p "$NGX_CONF.bak" "$NGX_CONF"; else rm -f "$NGX_CONF"; fi
@@ -5833,15 +5842,323 @@ cmd_telegram() {
   locked apply_or_die
 }
 
+# OxiDNS is independent of the host resolver and Xray DNS policy.
+OX_DIR=/usr/local/lib/autoxray-oxidns
+OX_UNIT=/etc/systemd/system/autoxray-oxidns.service
+OX_INCLUDE=/etc/nginx/oxidns.inc
+
+ox_status() {
+  jq -er 'if .oxidns == null then "not_installed"
+    elif .oxidns.enabled == true then "configured_enabled"
+    elif .oxidns.enabled == false then "configured_disabled"
+    else error("Invalid oxidns state") end' "$STATE"
+}
+
+ox_probe() {
+  # DNS wire query for example.com A, check ID, QR, RCODE and nonempty answer.
+  "$CURL" -q --noproxy '*' -fsS --max-time 4 \
+    -H 'Accept: application/dns-message' \
+    'http://127.0.0.1:8053/dns-query?dns=EjQBAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE' |
+    od -An -tu1 -N12 -v | awk 'NF==12 && $1==18 && $2==52 && $3>=128 && $4%16==0 && ($7+$8)>0 {ok=1} END{exit !ok}'
+}
+
+ox_health() {
+  local unit=autoxray-oxidns
+  [[ $DRY != 1 ]] || { echo unknown; return; }
+  [[ $(st '.oxidns.mode') != external ]] || unit=oxidns
+  if systemctl is-active --quiet "$unit" && ox_probe; then echo active; else echo not_active; fi
+}
+
+ox_location() {
+  local token status
+  status=$(ox_status) || return 1
+  [[ $status == configured_enabled ]] || return 0
+  case $(st '.oxidns.mode') in
+    external)
+      [[ -f $OX_INCLUDE && ! -L $OX_INCLUDE && $(stat -c %u "$OX_INCLUDE") == 0 ]] || return 1
+      local perm
+      perm=$(stat -c %a "$OX_INCLUDE") && (( (8#$perm & 022) == 0 )) || return 1
+      echo '    include /etc/nginx/oxidns.inc;' ;;
+    managed)
+      token=$(st '.oxidns.token') || return 1
+      [[ $token =~ ^[0-9a-f]{48}$ ]] || return 1
+      cat <<NGINX
+    location = /resolve/$token {
+        access_log off;
+        error_log /dev/null crit;
+        limit_except GET POST { deny all; }
+        client_max_body_size 64k;
+        proxy_pass_request_headers off;
+        proxy_set_header Host 127.0.0.1;
+        proxy_set_header Accept application/dns-message;
+        proxy_set_header Content-Type application/dns-message;
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 10s;
+        proxy_pass http://127.0.0.1:8053/dns-query;
+    }
+NGINX
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+ox_url() {
+  need_root
+  local domain token
+  [[ $(ox_status) == configured_enabled ]] || return 1
+  domain=$(st .domain) && [[ $domain =~ ^[a-zA-Z0-9.-]+$ && $domain == *.* ]] || return 1
+  case $(st '.oxidns.mode') in
+    managed) token=$(st '.oxidns.token') || return 1 ;;
+    external)
+      ox_location >/dev/null || return 1
+      # Accept exactly one literal endpoint, never arbitrary snippet content.
+      token=$(sed -nE 's|^[[:space:]]*location[[:space:]]+=[[:space:]]+/resolve/([a-f0-9]{48})[[:space:]]*[{].*$|\1|p' "$OX_INCLUDE") || return 1 ;;
+    *) return 1 ;;
+  esac
+  [[ $token =~ ^[0-9a-f]{48}$ ]] || return 1
+  printf 'https://%s/resolve/%s\n' "$domain" "$token"
+}
+
+# Sensitive URL goes to the private admin chat only on an explicit request.
+# Pass the JSON on stdin so neither the URL nor the bot token enters argv.
+ox_send_url() {
+  local chat=$1 url line
+  local -a px=()
+  bot_update_admin "$chat" || return 1
+  url=$(ox_url) || return 1
+  while IFS= read -r line; do px+=("$line"); done < <(tg_proxy)
+  jq -Rn --arg c "$chat" '
+    input as $url |
+    {chat_id: ($c|tonumber), text: ("Личный DoH. Не публикуйте ссылку.\n<code>" + $url + "</code>"),
+     parse_mode:"HTML", protect_content:true, link_preview_options:{is_disabled:true}}
+    + (if ($url|length)<=256 then
+         {reply_markup:{inline_keyboard:[[{text:"Скопировать DoH",copy_text:{text:$url}}]]}}
+       else {} end)' <<<"$url" |
+    curl -q -fsS --max-time 12 "${px[@]}" -H 'Content-Type: application/json' --data-binary @- -K <(tg_cfg sendMessage) |
+    jq -e '.ok == true' >/dev/null
+}
+
+# GitHub metadata binds the selected full release asset to its SHA-256.
+# Refuse to install when the digest or the unique binary member is absent.
+ox_fetch() {
+  local dir=$1 asset=oxidns-x86_64-unknown-linux-musl.tar.gz sha member
+  local api=https://api.github.com/repos/svenshi/oxidns/releases/tags/v1.7.1
+  local base=https://github.com/svenshi/oxidns/releases/download/v1.7.1
+  [[ $(uname -m) == x86_64 ]] || { warn 'OxiDNS: автоматическая установка только для x86_64.'; return 1; }
+  local -a opts=(-q -fsSL --proto '=https' --connect-timeout 10 --max-time 120 --retry 2)
+  sha=$("$CURL" "${opts[@]}" "$api" | jq -er --arg a "$asset" '
+    [.assets[] | select(.name==$a) | .digest] | select(length==1) | .[0] | strings | select(test("^sha256:[a-f0-9]{64}$")) | .[7:]') || return 1
+  "$CURL" "${opts[@]}" "$base/$asset" -o "$dir/full.tgz" || return 1
+  printf '%s  %s\n' "$sha" "$dir/full.tgz" | sha256sum --check --status || return 1
+  member=$(tar -tzf "$dir/full.tgz" | grep -E '^([A-Za-z0-9_.-]+/)*oxidns$') || return 1
+  [[ $member != *$'\n'* ]] || return 1
+  tar -xOzf "$dir/full.tgz" -- "$member" > "$dir/oxidns" && [[ -s $dir/oxidns ]]
+}
+
+ox_config() {
+  cat <<'YAML'
+log:
+  level: warn
+
+plugins:
+  - tag: cache
+    type: cache
+    args:
+      size: 4096
+      short_circuit: true
+
+  - tag: forward
+    type: forward
+    args:
+      concurrent: 2
+      upstreams:
+        - addr: "https://cloudflare-dns.com/dns-query"
+          dial_addr: "1.1.1.1"
+        - addr: "https://dns.google/dns-query"
+          dial_addr: "8.8.8.8"
+
+  - tag: main
+    type: sequence
+    args:
+      - exec: "$cache"
+      - exec: "$forward"
+      - exec: accept
+
+  - tag: udp
+    type: udp_server
+    args:
+      listen: "127.0.0.1:5300"
+      entry: main
+
+  - tag: tcp
+    type: tcp_server
+    args:
+      listen: "127.0.0.1:5300"
+      entry: main
+
+  - tag: doh
+    type: http_server
+    args:
+      listen: "127.0.0.1:8053"
+      enable_http3: false
+      entries:
+        - path: "/dns-query"
+          exec: main
+          json_api: false
+YAML
+}
+
+ox_unit() {
+  cat <<'UNIT'
+[Unit]
+Description=OxiDNS DNS Server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=autoxray-oxidns
+WorkingDirectory=/var/lib/autoxray-oxidns
+
+ExecStartPre=/usr/local/lib/autoxray-oxidns/oxidns check -c /usr/local/lib/autoxray-oxidns/config.yaml -d /var/lib/autoxray-oxidns
+ExecStart=/usr/local/lib/autoxray-oxidns/oxidns start -c /usr/local/lib/autoxray-oxidns/config.yaml -d /var/lib/autoxray-oxidns
+
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+ox_start() {
+  local i
+  systemctl enable --now autoxray-oxidns.service || return 1
+  for i in {1..6}; do
+    if systemctl is-active --quiet autoxray-oxidns && ox_probe; then return 0; fi
+    if (( i < 6 )); then sleep 1; fi
+  done
+  return 1
+}
+
+ox_available() {
+  local f
+  for f in "$OX_DIR" "$OX_UNIT" "$OX_INCLUDE" /etc/oxidns /usr/local/bin/oxidns /etc/systemd/system/oxidns.service; do
+    [[ ! -e $f && ! -L $f ]] || return 1
+  done
+  [[ $(systemctl show -p LoadState --value oxidns.service) == not-found &&
+     $(systemctl show -p LoadState --value autoxray-oxidns.service) == not-found ]]
+}
+
+ox_remove_files() {
+  systemctl disable --now autoxray-oxidns.service 2>/dev/null || true
+  rm -f -- "$OX_UNIT" "$OX_DIR/oxidns" "$OX_DIR/config.yaml"
+  rmdir -- "$OX_DIR" 2>/dev/null || true
+  systemctl daemon-reload
+}
+
+ox_install_files() { (
+  local dir ports
+  ox_available || { warn 'Найдена другая установка OxiDNS. Файлы сохранены.'; return 1; }
+  ports=$(ss -H -lntu 'sport = :5300 or sport = :8053') || return 1
+  [[ -z $ports ]] || { warn 'Порт 5300 или 8053 занят.'; return 1; }
+  dir=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$dir"' EXIT
+  ox_fetch "$dir" || { warn 'Не удалось получить или проверить архив OxiDNS.'; return 1; }
+  mkdir -m 755 "$OX_DIR" || return 1
+  if install -m 755 "$dir/oxidns" "$OX_DIR/oxidns" &&
+      write_generated_file "$OX_DIR/config.yaml" 644 ox_config &&
+      write_generated_file "$OX_UNIT" 644 ox_unit &&
+      systemctl daemon-reload && ox_start; then return 0; fi
+  ox_remove_files
+  return 1
+); }
+
+# The maintenance lock serializes service operations. Keep the state lock
+# only for publication and rollback, never during downloads.
+ox_publish() {
+  local old=$1 next=$2
+  [[ -f $TPL_DIR/nginx.conf ]] && grep -Fq '{{OXIDNS}}' "$TPL_DIR/nginx.conf" || return 1
+  [[ $(jq -c '.oxidns' "$STATE") == "$old" ]] || return 1
+  (st_edit --slurpfile dns /dev/fd/8 '.oxidns=$dns[0]' 8<<<"$next") || return 1
+  if render_nginx; then return 0; fi
+  (st_edit --slurpfile dns /dev/fd/8 'if $dns[0]==null then del(.oxidns) else .oxidns=$dns[0] end' 8<<<"$old") &&
+    render_nginx || warn 'Проверьте состояние DNS и nginx вручную.'
+  return 1
+}
+
+ox_change() {
+  need_root
+  [[ $DRY != 1 && $EUID -eq 0 ]] || return 1
+  need_state
+  ox_apply "$1"
+}
+
+ox_apply() {
+  local op=$1 status old next token mode
+  old=$(jq -c '.oxidns' "$STATE") || return 1
+  status=$(ox_status) || return 1
+  mode=$(st '.oxidns.mode // "managed"') || return 1
+  [[ $mode == managed || $mode == external ]] || return 1
+  case "$op/$status" in
+    install/not_installed)
+      token=$(openssl rand -hex 24) || return 1
+      [[ $token =~ ^[0-9a-f]{48}$ ]] || return 1
+      printf -v next '{"mode":"managed","enabled":true,"token":"%s"}' "$token"
+      ox_install_files || return 1
+      if ! locked ox_publish "$old" "$next"; then ox_remove_files; return 1; fi ;;
+    rotate/configured_enabled)
+      [[ $mode == managed ]] || return 1
+      token=$(openssl rand -hex 24) && [[ $token =~ ^[0-9a-f]{48}$ ]] || return 1
+      next=$(jq -c --rawfile key /dev/fd/8 '.token=($key|rtrimstr("\n"))' 8<<<"$token" <<<"$old") || return 1
+      locked ox_publish "$old" "$next" || return 1 ;;
+    adopt/not_installed)
+      # This trusted local snippet belongs to the administrator. Never edit it.
+      systemctl is-active --quiet oxidns && ox_probe || return 1
+      locked ox_publish "$old" '{"mode":"external","enabled":true}' || return 1 ;;
+    enable/configured_disabled)
+      next=$(jq -c '.enabled=true' <<<"$old") || return 1
+      if [[ $mode == managed ]]; then
+        if ! ox_start; then systemctl disable --now autoxray-oxidns; return 1; fi
+      else
+        [[ $(ox_health) == active ]] || return 1
+      fi
+      if ! locked ox_publish "$old" "$next"; then
+        [[ $mode != managed ]] || systemctl disable --now autoxray-oxidns
+        return 1
+      fi ;;
+    disable/configured_enabled)
+      next=$(jq -c '.enabled=false' <<<"$old") || return 1
+      locked ox_publish "$old" "$next" || return 1
+      if [[ $mode == managed ]] && ! systemctl disable --now autoxray-oxidns; then
+        ox_start && locked ox_publish "$next" "$old" || warn 'Проверьте OxiDNS и nginx.'
+        return 1
+      fi ;;
+    *) warn 'Проверьте autoxray modules status oxidns.'; return 1 ;;
+  esac
+  ok 'Настройки OxiDNS применены.'
+  if [[ $mode == managed && $op != disable && $op != adopt ]]; then echo 'Адрес DoH: autoxray dns url'; fi
+}
+
 # Module registry. Future modules must explicitly register an implementation;
 # planned entries must not be mistaken for installable packages.
 module_ids() {
-  printf '%s\n' telegram-bot telegram-proxy fail2ban ai-guardian ai-assistant
+  printf '%s\n' telegram-bot telegram-proxy fail2ban oxidns ai-guardian ai-assistant
 }
 
 module_status() {
   local id=$1 value
   case $id in
+    oxidns) ox_status ;;
     telegram-bot)
       value=$(st '.bot.enabled // false') || return 1
       if [[ ! -s $BOT_TOKEN_FILE ]]; then printf '%s\n' not_configured
@@ -5866,6 +6183,7 @@ module_health() {
   local id=$1 status
   status=$(module_status "$id") || return 2
   case $id in
+    oxidns) ox_health ;;
     telegram-bot|telegram-proxy)
       if [[ $DRY == 1 ]]; then printf '%s\n' unknown; return 0; fi
       if [[ $id == telegram-bot ]]; then
@@ -5884,6 +6202,7 @@ module_health() {
 # Explicit allowlist: status entries are not automatically actionable.
 module_actions() {
   case ${1:-} in
+    oxidns) printf '%s\n' install enable disable ;;
     fail2ban) printf '%s\n' install ;;
     telegram-proxy) printf '%s\n' update provision enable disable ;;
     telegram-bot) printf '%s\n' enable disable provision ;;
@@ -5896,6 +6215,7 @@ module_install() {
   need_root
   [[ $DRY != 1 && $EUID -eq 0 ]] || die 'Установка модулей требует root и отключённого AX_DRY.'
   case ${1:-} in
+    oxidns) ox_change install ;;
     fail2ban)
       cmd_setup_fail2ban || return $?
       [[ $(module_status fail2ban) == active ]] || { warn 'Jail sshd недоступен после настройки.'; return 1; } ;;
@@ -5987,6 +6307,7 @@ module_toggle() {
   [[ $DRY != 1 && $EUID -eq 0 ]] || die 'Изменение состояния модулей требует root и отключённого AX_DRY.'
   need_state
   case "${1:-}/${2:-}" in
+    oxidns/enable|oxidns/disable) ox_change "$2" ;;
     telegram-proxy/enable|telegram-proxy/disable) locked module_proxy_switch "$2" ;;
     telegram-bot/enable) module_bot_set_enabled true ;;
     telegram-bot/disable) module_bot_set_enabled false ;;
@@ -6085,7 +6406,7 @@ cmd_modules() {
       module_actions "$2" || die 'Неизвестный модуль.' ;;
     install)
       [[ $# == 3 && ${3:-} == --yes ]] || die 'Использование: autoxray modules install ID --yes'
-      [[ $(module_actions "$2") == install ]] || die 'Установка этого модуля не поддерживается.'
+      module_actions "$2" | grep -qx install || die 'Установка этого модуля не поддерживается.'
       [[ $DRY != 1 && $EUID -eq 0 ]] || die 'Установка модулей требует root и отключённого AX_DRY.'
       with_update_lock module_install "$2" ;;
     update)
@@ -6100,7 +6421,7 @@ cmd_modules() {
       with_update_lock module_provision "$2" ;;
     enable|disable)
       [[ $# == 3 && ${3:-} == --yes ]] || die "Использование: autoxray modules $1 ID --yes"
-      [[ $2 == telegram-bot || $2 == telegram-proxy ]] || die 'Изменение состояния этого модуля не поддерживается.'
+      [[ $2 == telegram-bot || $2 == telegram-proxy || $2 == oxidns ]] || die 'Изменение состояния этого модуля не поддерживается.'
       [[ $DRY != 1 && $EUID -eq 0 ]] || die 'Изменение состояния модулей требует root и отключённого AX_DRY.'
       with_update_lock module_toggle "$2" "$1" ;;
     *) die 'Использование: autoxray modules [list|status ID|health ID|actions ID|install ID --yes|update ID --yes|provision ID --yes|enable ID --yes|disable ID --yes]' ;;
@@ -6112,6 +6433,7 @@ MODULE_CONFIRM_DIR=/run/autoxray-module-confirm
 
 module_title() {
   case $1 in
+    oxidns) echo 'OxiDNS · DNS over HTTPS' ;;
     telegram-bot) echo 'Telegram Bot' ;;
     telegram-proxy) echo 'Telegram Proxy' ;;
     fail2ban) echo 'Fail2ban SSH' ;;
@@ -6140,6 +6462,12 @@ module_remote_actions() {
   local id=$1 status health
   status=$(module_status "$id") || return 1
   case "$id/$status" in
+    oxidns/not_installed)
+      if [[ $(uname -m) == x86_64 ]] && ox_available; then echo install; fi ;;
+    oxidns/configured_enabled)
+      echo disable
+      if [[ $(st '.oxidns.mode') == managed ]]; then echo rotate; fi ;;
+    oxidns/configured_disabled) echo enable ;;
     fail2ban/not_installed) echo install ;;
     telegram-proxy/not_enabled)
       # Do not silently overwrite an unmanaged or partially installed proxy.
@@ -6164,6 +6492,10 @@ module_remote_actions() {
 
 module_operation_name() {
   case "$1/$2" in
+    oxidns/install) echo 'Установить OxiDNS' ;;
+    oxidns/rotate) echo 'Сменить секретный адрес DoH' ;;
+    oxidns/enable) echo 'Включить DoH' ;;
+    oxidns/disable) echo 'Отключить DoH' ;;
     fail2ban/install) echo 'Установить защиту SSH' ;;
     telegram-proxy/provision) echo 'Установить прокси' ;;
     telegram-proxy/update) echo 'Обновить прокси' ;;
@@ -6200,6 +6532,15 @@ bot_modules_show() {
     text=$(printf '<b>%s</b>\nНастройка — %s\nСостояние — %s' "$title" "$(module_label "$status")" "$(module_label "$health")")
     if [[ $id == telegram-bot ]]; then
       text+=$'\nОтключение доступно только через SSH.'
+    elif [[ $id == oxidns ]]; then
+      if [[ $status == configured_enabled ]]; then
+        module_rows+=("$(module_button '🔗 Получить ссылку DoH' mod:link:oxidns)")
+      fi
+      if [[ $(st '.oxidns.mode') == external ]]; then
+        text+=$'\nВнешняя служба. Управляется только маршрут DoH в nginx.'
+      else
+        text+=$'\nЛокальный DNS и DoH на HTTPS 443. Ссылка по кнопке или через SSH: autoxray dns url'
+      fi
     elif [[ $id == fail2ban && $status == active ]]; then
       module_rows+=("$(module_button 'Баны и статистика SSH' f2b:p:0)")
     elif [[ $id == telegram-proxy ]]; then
@@ -6251,13 +6592,17 @@ bot_module_callback() {
   local chat=$1 mid=$2 data=$3 id op label nonce kb choice pair warning
   bot_update_admin "$chat" || return 0
   [[ $mid =~ ^[1-9][0-9]{0,19}$ ]] || return 0
-  if [[ $data =~ ^mod:view:([a-z0-9-]+)$ ]]; then
+  if [[ $data == mod:link:oxidns ]]; then
+    ox_send_url "$chat" || tg_send "$chat" 'Ссылка недоступна. Проверьте OxiDNS и autoxray dns url.'
+  elif [[ $data =~ ^mod:view:([a-z0-9-]+)$ ]]; then
     bot_modules_show "$chat" "$mid" "${BASH_REMATCH[1]}"
   elif [[ $data =~ ^mod:ask:([a-z0-9-]+):([a-z]+)$ ]]; then
     id=${BASH_REMATCH[1]} op=${BASH_REMATCH[2]}
     module_can_run "$id" "$op" || { bot_modules_show "$chat" "$mid"; return; }
     label=$(module_operation_name "$id" "$op") || return 1
     warning='Соединения через прокси могут прерваться.'
+    if [[ $id == oxidns ]]; then warning='Изменится доступность DoH. Проверьте DNS клиентов.'; fi
+    if [[ $id/$op == oxidns/rotate ]]; then warning='Старый адрес перестанет работать. Новый адрес доступен в карточке OxiDNS.'; fi
     if [[ $id == fail2ban ]]; then warning='Недавние ошибки SSH могут привести к бану. Проверьте доступ к консоли VPS.'; fi
     nonce=$(module_ticket issue "$chat" "$mid" "$id" "$op") || { tg_send "$chat" 'Не удалось создать подтверждение.'; return; }
     kb=$(jq -nc --arg n "$nonce" '{inline_keyboard:[[{text:"Подтвердить",callback_data:("mod:yes:"+$n)},{text:"Отмена",callback_data:("mod:no:"+$n)}]]}')
@@ -6281,6 +6626,7 @@ bot_module_apply() {
   local chat=$1 id=$2 op=$3
   bot_update_admin "$chat" && module_can_run "$id" "$op" || return 1
   case "$id/$op" in
+    oxidns/install|oxidns/enable|oxidns/disable|oxidns/rotate) ox_change "$op" ;;
     fail2ban/install) module_install "$id" ;;
     telegram-proxy/provision) module_provision "$id" ;;
     telegram-proxy/update) module_update "$id" ;;
@@ -8801,6 +9147,7 @@ cmd_uninstall() {
   warn "Будут удалены: Xray, nginx, acme.sh, сайт-маскировка ($web), Telegram Web Proxy, ключи и данные пользователей."
   warn "Сначала сделайте бэкап, если он может понадобиться: autoxray backup"
   read -rp "Для подтверждения введите yes: " a; [[ $a == yes ]] || die "Отменено."
+  if [[ $(st '.oxidns.mode') == managed ]]; then ox_remove_files || warn 'Проверьте удаление OxiDNS.'; fi
   svc disable --now autoxray-bot 2>/dev/null; rm -f "$BOT_UNIT"
   hop_clear; svc disable autoxray-hop 2>/dev/null; rm -f "$HOP_UNIT"
   [[ -f $TPL_DIR/telegram/uninstall.sh ]] && bash "$TPL_DIR/telegram/uninstall.sh" || true
@@ -9309,6 +9656,7 @@ usage() {
   echo -e "  ${C}autoxray fail2ban${N} status|stats|report|web|ban|unban|ignore|notify   ${D}статистика, отчёт и защита SSH/404/SNI${N}"
   echo -e "  ${C}autoxray hop${N} on [20000-30000]|off|status   ${D}Hysteria2 меняет UDP-порты (port hopping)${N}"
   echo -e "  ${C}autoxray argo${N} status|host <домен>|quick on|token <T> <домен>|off   ${D}резервный Cloudflare CDN / Argo${N}"
+  echo -e "  ${C}autoxray dns${N} url | rotate --yes | adopt --yes  ${D}адрес DoH или подключение существующего oxidns.inc${N}"
   echo -e "  ${C}autoxray modules${N} [list|status ID|health ID|actions ID|install ID --yes|update ID --yes|provision ID --yes|enable ID --yes|disable ID --yes]   ${D}дополнительные компоненты${N}"
   echo -e "${H}Обслуживание${N}"
   echo -e "  ${C}autoxray backup${N} [файл]  ${C}restore${N} [--check|--yes] <файл>  ${C}render${N}  ${D}пересобрать конфиги${N}"
@@ -9337,6 +9685,12 @@ main() {
     core)         cmd_core "$@" ;;
     render)       cmd_render ;;
     rules)        cmd_rules "$@" ;;
+    dns)
+      case "$*" in
+        url) ox_url || die 'Проверьте состояние OxiDNS и маршрут /resolve/ в nginx.' ;;
+        'adopt --yes'|'rotate --yes') need_root; with_update_lock ox_change "$1" ;;
+        *) die 'Использование: autoxray dns url | rotate --yes | adopt --yes' ;;
+      esac ;;
     modules)      cmd_modules "$@" ;;
     init)         cmd_init "$@" ;;
     migrate)      cmd_migrate "$@" ;;

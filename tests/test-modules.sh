@@ -25,7 +25,7 @@ f2b_client() { return 0; }
 f2b_client() { return 1; }
 [[ $(module_status fail2ban) == sshd_unavailable ]]
 [[ $(cmd_modules status ai-assistant) == 'ai-assistant: unavailable' ]]
-[[ $(cmd_modules list | wc -l) == 5 ]]
+[[ $(cmd_modules list | wc -l) == 6 ]]
 if (cmd_modules install ai-assistant) 2>/dev/null; then exit 1; fi
 if (cmd_modules status unknown) 2>/dev/null; then exit 1; fi
 cmp "$STATE" "$tmp/original"
