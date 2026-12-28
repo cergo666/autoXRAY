@@ -63,6 +63,23 @@ button mod:view:oxidns >/dev/null
   click_dns() {
     bot_handle_update "{\"callback_query\":{\"id\":\"id\",\"from\":{\"id\":$1},\"message\":{\"chat\":{\"id\":$2,\"type\":\"$3\"},\"message_id\":77},\"data\":\"mod:link:oxidns\"}}"
   }
+  OX_DIR="$tmp/managed"
+  mkdir "$OX_DIR"
+  touch "$OX_DIR/oxidns"
+  chmod 755 "$OX_DIR/oxidns"
+  ox_release() { echo 'v1.9.0 mock'; }
+  callback mod:view:oxidns
+  button mod:ask:oxidns:update-v1.9.0 >/dev/null
+  grep -Fq 'v1.7.1' "$tmp/reply"
+  callback mod:ask:oxidns:update-v1.9.0
+  grep -Fq 'v1.9.0' "$tmp/reply"
+  nonce=$(awk '{print $3}' "$MODULE_CONFIRM_DIR/123")
+  callback "mod:yes:$nonce"
+  grep -Fq 'oxidns update-v1.9.0' "$tmp/jobs"
+  rm "$tmp/jobs"
+  callback "mod:yes:$nonce"
+  [[ ! -e $tmp/jobs ]]
+  ox_release() { return 1; }
   callback mod:view:oxidns
   button mod:link:oxidns >/dev/null
   if grep -Fq "$token" "$tmp/kb" "$tmp/reply"; then exit 1; fi

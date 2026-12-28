@@ -5940,20 +5940,86 @@ ox_send_url() {
 
 # GitHub metadata binds the selected full release asset to its SHA-256.
 # Refuse to install when the digest or the unique binary member is absent.
+OX_ASSET=oxidns-x86_64-unknown-linux-musl.tar.gz
+
+ox_release() {
+  local data
+  data=$("$CURL" -q -fsS --proto '=https' --connect-timeout 3 --max-time 6 \
+    https://api.github.com/repos/svenshi/oxidns/releases/latest) || return 1
+  jq -ser --arg a "$OX_ASSET" '
+    select(length==1) | .[0] | select(.draft==false and .prerelease==false) |
+    .tag_name as $v | select($v|strings|test("\\Av(0|[1-9][0-9]{0,8})(\\.(0|[1-9][0-9]{0,8})){2}\\z")) |
+    [.assets[] | select(.name==$a)] | select(length==1) |
+    .[0].digest | strings | select(test("\\Asha256:[a-f0-9]{64}\\z")) |
+    $v+" "+.[7:]' <<<"$data"
+}
+
 ox_fetch() {
-  local dir=$1 asset=oxidns-x86_64-unknown-linux-musl.tar.gz sha member
-  local api=https://api.github.com/repos/svenshi/oxidns/releases/tags/v1.7.1
-  local base=https://github.com/svenshi/oxidns/releases/download/v1.7.1
+  local dir=$1 release tag sha member
   [[ $(uname -m) == x86_64 ]] || { warn 'OxiDNS: автоматическая установка только для x86_64.'; return 1; }
-  local -a opts=(-q -fsSL --proto '=https' --connect-timeout 10 --max-time 120 --retry 2)
-  sha=$("$CURL" "${opts[@]}" "$api" | jq -er --arg a "$asset" '
-    [.assets[] | select(.name==$a) | .digest] | select(length==1) | .[0] | strings | select(test("^sha256:[a-f0-9]{64}$")) | .[7:]') || return 1
-  "$CURL" "${opts[@]}" "$base/$asset" -o "$dir/full.tgz" || return 1
+  release=${2:-}
+  if [[ -z $release ]]; then release=$(ox_release) || return 1; fi
+  read -r tag sha <<<"$release"
+  "$CURL" -q -fsSL --proto '=https' --connect-timeout 10 --max-time 120 --retry 2 \
+    "https://github.com/svenshi/oxidns/releases/download/$tag/$OX_ASSET" -o "$dir/full.tgz" || return 1
   printf '%s  %s\n' "$sha" "$dir/full.tgz" | sha256sum --check --status || return 1
   member=$(tar -tzf "$dir/full.tgz" | grep -E '^([A-Za-z0-9_.-]+/)*oxidns$') || return 1
   [[ $member != *$'\n'* ]] || return 1
-  tar -xOzf "$dir/full.tgz" -- "$member" > "$dir/oxidns" && [[ -s $dir/oxidns ]]
+  tar -xOzf "$dir/full.tgz" -- "$member" > "$dir/oxidns" && [[ -s $dir/oxidns ]] &&
+    printf '%s\n' "$tag" > "$dir/version"
 }
+
+ox_managed() {
+  [[ $(st '.oxidns.mode') == managed && $(ox_status) == configured_enabled &&
+     -f $OX_DIR/oxidns && -x $OX_DIR/oxidns && ! -L $OX_DIR/oxidns ]]
+}
+
+ox_installed() {
+  local tag
+  # The only managed release before version tracking was v1.7.1.
+  if [[ ! -e $OX_DIR/version && ! -L $OX_DIR/version ]]; then echo v1.7.1; return; fi
+  [[ -f $OX_DIR/version && ! -L $OX_DIR/version ]] && read -r tag < "$OX_DIR/version" &&
+    [[ $tag =~ ^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] && echo "$tag"
+}
+
+ox_newer() {
+  [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1) == "$2" ]]
+}
+
+# Under the maintenance lock. Stage on the same filesystem for atomic rename.
+ox_update() { (
+  local expected=${1:-} current release tag dir unit=autoxray-oxidns.service
+  [[ $DRY != 1 ]] && ox_managed || { warn 'Нужен включённый OxiDNS под управлением autoXRAY.'; return 1; }
+  current=$(ox_installed) || return 1
+  release=$(ox_release) || { warn 'Не удалось проверить релиз OxiDNS.'; return 1; }
+  tag=${release%% *}
+  [[ -z $expected || $expected == "$tag" ]] || return 79
+  if [[ $current == "$tag" ]]; then echo "OxiDNS $current уже установлен."; return 0; fi
+  ox_newer "$current" "$tag" || { warn 'Понижение версии OxiDNS запрещено.'; return 1; }
+  systemctl is-active --quiet "$unit" || return 1
+  dir=$(mktemp -d "$OX_DIR/.update.XXXXXXXX") || return 1
+  trap 'rm -rf -- "$dir"' EXIT
+  ox_fetch "$dir" "$release" && chmod 755 "$dir/oxidns" && chmod 644 "$dir/version" ||
+    { warn 'Не удалось получить или проверить архив OxiDNS.'; return 1; }
+  ox_managed && [[ $(ox_installed) == "$current" ]] && systemctl is-active --quiet "$unit" || return 1
+  ln -- "$OX_DIR/oxidns" "$dir/previous" && mv -fT -- "$dir/oxidns" "$OX_DIR/oxidns" || return 1
+  if ox_restart_checked "$unit" && mv -fT -- "$dir/version" "$OX_DIR/version"; then
+    echo "OxiDNS обновлён с $current до $tag."
+    return 0
+  fi
+  if ! mv -fT -- "$dir/previous" "$OX_DIR/oxidns"; then
+    trap - EXIT
+    warn "Не удалось вернуть бинарник. Резервная копия в $dir/previous"
+    return 76
+  fi
+  systemctl reset-failed "$unit" 2>/dev/null || true
+  if ox_restart_checked "$unit"; then
+    warn "Обновление не удалось. Восстановлен OxiDNS $current, DoH работает."
+    return 80
+  fi
+  warn 'Бинарник восстановлен. Проверьте systemctl status autoxray-oxidns.'
+  return 76
+); }
 
 # Compact selection is carried by the keyboard. No URL or secret in callbacks.
 OX_EXTERNAL_CONFIG=/etc/oxidns/config.yaml
@@ -6236,7 +6302,7 @@ ox_available() {
 
 ox_remove_files() {
   systemctl disable --now autoxray-oxidns.service 2>/dev/null || true
-  rm -f -- "$OX_UNIT" "$OX_DIR/oxidns" "$OX_DIR/config.yaml"
+  rm -f -- "$OX_UNIT" "$OX_DIR/version" "$OX_DIR/oxidns" "$OX_DIR/config.yaml"
   rmdir -- "$OX_DIR" 2>/dev/null || true
   systemctl daemon-reload
 }
@@ -6250,7 +6316,8 @@ ox_install_files() { (
   trap 'rm -rf -- "$dir"' EXIT
   ox_fetch "$dir" || { warn 'Не удалось получить или проверить архив OxiDNS.'; return 1; }
   mkdir -m 755 "$OX_DIR" || return 1
-  if install -m 755 "$dir/oxidns" "$OX_DIR/oxidns" &&
+  if install -m 644 "$dir/version" "$OX_DIR/version" &&
+      install -m 755 "$dir/oxidns" "$OX_DIR/oxidns" &&
       write_generated_file "$OX_DIR/config.yaml" 644 ox_config &&
       write_generated_file "$OX_UNIT" 644 ox_unit &&
       systemctl daemon-reload && ox_start; then return 0; fi
@@ -6671,6 +6738,9 @@ module_operation_name() {
       local value
       value=$(ox_parse_draft "$2") || return 1
       printf 'Изменить DNS — %s\n' "$(ox_describe "$value")" ;;
+    oxidns/update-v*)
+      [[ $2 =~ ^update-v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$ ]] || return 1
+      echo "Обновить OxiDNS до ${2#update-}" ;;
     oxidns/install) echo 'Установить OxiDNS' ;;
     oxidns/rotate) echo 'Сменить секретный адрес DoH' ;;
     oxidns/enable) echo 'Включить DoH' ;;
@@ -6685,6 +6755,12 @@ module_operation_name() {
 }
 
 module_can_run() {
+  if [[ $1 == oxidns && $2 == update-v* ]]; then
+    local current
+    module_operation_name "$1" "$2" >/dev/null && ox_managed && current=$(ox_installed) &&
+      ox_newer "$current" "${2#update-}"
+    return
+  fi
   if [[ $1 == oxidns && $2 == dns-* ]]; then ox_can_apply "$2"; return; fi
   module_operation_name "$1" "$2" >/dev/null && module_remote_actions "$1" | grep -Fxq -- "$2"
 }
@@ -6716,7 +6792,19 @@ bot_modules_show() {
       if [[ $status == configured_enabled ]]; then
         module_rows+=("$(module_button '🔗 Получить ссылку DoH' mod:link:oxidns)")
       fi
-      local dns_settings
+      local dns_settings installed latest release
+      if [[ $DRY != 1 ]] && ox_managed && installed=$(ox_installed); then
+        text+=$'\n'"Установлена $installed"
+        if release=$(ox_release); then
+          latest=${release%% *}
+          text+=" · стабильная $latest"
+          if ox_newer "$installed" "$latest"; then
+            module_rows+=("$(module_button "Обновить OxiDNS до $latest" "mod:ask:oxidns:update-$latest")")
+          fi
+        else
+          text+=' · не удалось проверить релиз'
+        fi
+      fi
       if dns_settings=$(ox_current); then
         text+=$(printf '\n%s' "$(ox_describe "$dns_settings")")
         module_rows+=("$(module_button '⚙ Настройки DNS' mod:dns:open)")
@@ -6783,13 +6871,14 @@ bot_module_callback() {
     ox_send_url "$chat" || tg_send "$chat" 'Ссылка недоступна. Проверьте OxiDNS и autoxray dns url.'
   elif [[ $data =~ ^mod:view:([a-z0-9-]+)$ ]]; then
     bot_modules_show "$chat" "$mid" "${BASH_REMATCH[1]}"
-  elif [[ $data =~ ^mod:ask:([a-z0-9-]+):([a-z]+|dns-[0-9a-f]{16}-[0-9-]+)$ ]]; then
+  elif [[ $data =~ ^mod:ask:([a-z0-9-]+):([a-z]+|update-v[0-9.]+|dns-[0-9a-f]{16}-[0-9-]+)$ ]]; then
     id=${BASH_REMATCH[1]} op=${BASH_REMATCH[2]}
     module_can_run "$id" "$op" || { bot_modules_show "$chat" "$mid"; return; }
     label=$(module_operation_name "$id" "$op") || return 1
     warning='Соединения через прокси могут прерваться.'
     if [[ $id == oxidns ]]; then warning='Изменится доступность DoH. Проверьте DNS клиентов.'; fi
     if [[ $id/$op == oxidns/dns-* ]]; then warning='Служба перезапустится, кэш очистится. Адрес DoH сохранится.'; fi
+    if [[ $id/$op == oxidns/update-* ]]; then warning='Служба перезапустится. Возможен краткий перерыв. Адрес DoH сохранится.'; fi
     if [[ $id/$op == oxidns/rotate ]]; then warning='Старый адрес перестанет работать. Новый адрес доступен в карточке OxiDNS.'; fi
     if [[ $id == fail2ban ]]; then warning='Недавние ошибки SSH могут привести к бану. Проверьте доступ к консоли VPS.'; fi
     nonce=$(module_ticket issue "$chat" "$mid" "$id" "$op") || { tg_send "$chat" 'Не удалось создать подтверждение.'; return; }
@@ -6814,6 +6903,7 @@ bot_module_apply() {
   local chat=$1 id=$2 op=$3
   bot_update_admin "$chat" && module_can_run "$id" "$op" || return 1
   case "$id/$op" in
+    oxidns/update-v*) ox_update "${op#update-}" ;;
     oxidns/dns-*) locked ox_save_settings "$op" ;;
     oxidns/install|oxidns/enable|oxidns/disable|oxidns/rotate) ox_change "$op" ;;
     fail2ban/install) module_install "$id" ;;
@@ -6843,6 +6933,8 @@ bot_module_job() {
     0) msg="✅ $label — выполнено." ;;
     76) msg='⚠️ Восстановление DNS не подтверждено. Проверьте конфигурацию и службу по SSH.' ;;
     77) msg='⚠️ YAML отличается от ожидаемого. Файл сохранён без изменений. Проверьте его по SSH.' ;;
+    79) msg='Релиз OxiDNS изменился. Откройте /modules и подтвердите новую версию.' ;;
+    80) msg='Обновление OxiDNS не удалось. Прежняя версия восстановлена, DoH работает.' ;;
     78) msg='⚠️ Не удалось применить настройки DNS. Прежняя конфигурация восстановлена, проверка DoH прошла.' ;;
     75) msg='Другая операция обслуживания уже выполняется.' ;;
     *) msg="⚠️ $label — ошибка или состояние изменилось. Проверьте autoxray doctor." ;;
@@ -9853,6 +9945,7 @@ usage() {
   echo -e "  ${C}autoxray hop${N} on [20000-30000]|off|status   ${D}Hysteria2 меняет UDP-порты (port hopping)${N}"
   echo -e "  ${C}autoxray argo${N} status|host <домен>|quick on|token <T> <домен>|off   ${D}резервный Cloudflare CDN / Argo${N}"
   echo -e "  ${C}autoxray dns${N} allow-settings|deny-settings --yes  ${D}доступ к настройкам внешнего OxiDNS через Telegram${N}"
+  echo -e "  ${C}autoxray dns update${N}  Обновить включённый OxiDNS под управлением autoXRAY"
   echo -e "  ${C}autoxray dns${N} url | rotate --yes | adopt --yes  ${D}адрес DoH или подключение существующего oxidns.inc${N}"
   echo -e "  ${C}autoxray modules${N} [list|status ID|health ID|actions ID|install ID --yes|update ID --yes|provision ID --yes|enable ID --yes|disable ID --yes]   ${D}дополнительные компоненты${N}"
   echo -e "${H}Обслуживание${N}"
@@ -9884,12 +9977,13 @@ main() {
     rules)        cmd_rules "$@" ;;
     dns)
       case "$*" in
+        update) need_root; need_state; with_update_lock ox_update ;;
         url) ox_url || die 'Проверьте состояние OxiDNS и маршрут /resolve/ в nginx.' ;;
         'allow-settings --yes'|'deny-settings --yes')
           [[ $# == 2 && $DRY != 1 && $EUID -eq 0 ]] || return 1
           with_update_lock locked ox_allow_settings "$1" ;;
         'adopt --yes'|'rotate --yes') need_root; with_update_lock ox_change "$1" ;;
-        *) die 'Использование: autoxray dns url | rotate --yes | adopt --yes | allow-settings --yes | deny-settings --yes' ;;
+        *) die 'Использование: autoxray dns update | url | rotate --yes | adopt --yes | allow-settings --yes | deny-settings --yes' ;;
       esac ;;
     modules)      cmd_modules "$@" ;;
     init)         cmd_init "$@" ;;

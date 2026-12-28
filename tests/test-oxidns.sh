@@ -19,19 +19,65 @@ systemctl() { echo "$*" >>"$tmp/calls"; }
   digest=$(sha256sum "$tmp/archive" | cut -d' ' -f1)
   uname() { echo x86_64; }
   export CURL=mock_download
+  tag=v1.10.0
+  preview=false
   mock_download() {
-    if [[ ${*: -1} == */v1.7.1 ]]; then
-      printf '{"assets":[{"name":"oxidns-x86_64-unknown-linux-musl.tar.gz","digest":"sha256:%s"}]}' "$digest"
+    if [[ ${*: -1} == */releases/latest ]]; then
+      printf '{"tag_name":"%s","draft":false,"prerelease":%s,"assets":[{"name":"oxidns-x86_64-unknown-linux-musl.tar.gz","digest":"sha256:%s"}]}' "$fixture_tag" "$preview" "$digest"
     else
+      [[ $* == *"/download/$fixture_tag/$OX_ASSET"* ]] || return 1
       cp "$tmp/archive" "${*: -1}"
     fi
   }
+  fixture_tag=$tag
   ox_fetch "$tmp/fetch"
   cmp "$tmp/release/oxidns" "$tmp/fetch/oxidns"
+  [[ $(cat "$tmp/fetch/version") == "$fixture_tag" ]]
+  preview=true
+  if ox_release; then exit 1; fi
+  preview=false
+  fixture_tag='v1.10.0-rc1'
+  if ox_release; then exit 1; fi
+  fixture_tag=v1.10.0
+  export DRY=0
+  OX_DIR="$tmp/bin"
+  mkdir "$OX_DIR"
+  echo old >"$OX_DIR/oxidns"
+  chmod 755 "$OX_DIR/oxidns"
+  echo config >"$OX_DIR/config.yaml"
+  STATE="$tmp/update-state"
+  echo '{"oxidns":{"mode":"managed","enabled":true,"token":"unchanged","settings":"3-4096-2"}}' >"$STATE"
+  cp "$STATE" "$tmp/before"
+  sleep() { :; }
+  ox_probe() { [[ $(cat "$OX_DIR/oxidns") == old || -f $tmp/healthy ]]; }
+  rc=0
+  ox_update v1.8.0 || rc=$?
+  [[ $rc == 79 && ! -e $tmp/calls ]]
+  rc=0
+  ox_update || rc=$?
+  [[ $rc == 80 && $(cat "$OX_DIR/oxidns") == old && $(ox_installed) == v1.7.1 ]]
+  touch "$tmp/healthy"
+  ox_update v1.10.0
+  [[ $(ox_installed) == v1.10.0 && -x $OX_DIR/oxidns && $(cat "$OX_DIR/config.yaml") == config ]]
+  cmp "$STATE" "$tmp/before"
+  cmp "$OX_DIR/oxidns" "$tmp/release/oxidns"
+  rm "$tmp/calls"
+  ox_update
+  fixture_tag=v1.9.9
+  if ox_update; then exit 1; fi
+  fixture_tag=v1.11.0
   printf x >>"$tmp/archive"
-  if ox_fetch "$tmp/fetch"; then exit 1; fi
+  if ox_update; then exit 1; fi
   digest=''
-  if ox_fetch "$tmp/fetch"; then exit 1; fi
+  if ox_update; then exit 1; fi
+  ! grep -q "^restart " "$tmp/calls" || exit 1
+  [[ $(ox_installed) == v1.10.0 ]]
+  sed -i 's/managed/external/' "$STATE"
+  if ox_update; then exit 1; fi
+  sed -i 's/external/managed/;s/true/false/' "$STATE"
+  if ox_update; then exit 1; fi
+  echo 'OxiDNS update: latest, integrity, rollback, stable settings and downgrade checks passed'
+
 )
 (
   export CURL=mock_doh
